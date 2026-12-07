@@ -99,96 +99,116 @@ class OsdGlRenderer(
             ?: throw IllegalStateException("OsdGlRenderer.start() must be called before camera setup")
     }
 
+    /**
+     * Initialize EGL/GL on the dedicated render thread (required on HyperOS — using a
+     * context from another thread causes native crashes).
+     */
     fun start() {
-        eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-        if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
-            throw IllegalStateException("eglGetDisplay failed")
-        }
-        val version = IntArray(2)
-        // EGL14 的 Kotlin 重载签名较怪，这里按 (display, p1, p2, p3, p4) 形式调用。
-        if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
-            throw IllegalStateException("eglInitialize failed")
-        }
-        eglConfig = chooseEglConfig(eglDisplay)
-        eglContext = createEglContext(eglDisplay, eglConfig)
-        eglSurface = createEglWindowSurface(eglDisplay, eglConfig, outputSurface)
-
-        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
-            throw IllegalStateException("eglMakeCurrent failed")
-        }
-
-        // Create OES texture + SurfaceTexture only with a current EGL context.
-        externalTextureId = createExternalTexture()
-        cameraSurfaceTexture = SurfaceTexture(externalTextureId).also { st ->
-            st.setDefaultBufferSize(outputWidth, outputHeight)
-            st.setOnFrameAvailableListener {
-                synchronized(frameLock) {
-                    frameAvailable = true
-                    frameLock.notifyAll()
-                }
-            }
-        }
-
-        cameraProgram = createCameraProgram()
-        overlayProgram = createOverlayProgram()
-
-        setupOverlayTexture()
-
-        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-        GLES20.glEnable(GLES20.GL_BLEND)
-        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
-
-        val posCamera = floatArrayOf(
-            -1f, -1f,
-            1f, -1f,
-            -1f, 1f,
-            1f, 1f
-        )
-        // Tex coords: for OES external textures, transform matrix is applied in shader.
-        val texCamera = floatArrayOf(
-            0f, 1f,
-            1f, 1f,
-            0f, 0f,
-            1f, 0f
-        )
-        val posBufferCamera = createFloatBuffer(posCamera)
-        val texBufferCamera = createFloatBuffer(texCamera)
-
-        val posOverlay = floatArrayOf(
-            -1f, if (overlayBottom) -1f else overlayTopNdc, // bottom-left
-            1f, if (overlayBottom) -1f else overlayTopNdc,
-            -1f, overlayTopNdc,
-            1f, overlayTopNdc
-        )
-        val overlayTex = floatArrayOf(
-            0f, if (overlayBottom) 1f else 0f,
-            1f, if (overlayBottom) 1f else 0f,
-            0f, if (overlayBottom) 0f else 1f,
-            1f, if (overlayBottom) 0f else 1f
-        )
-        val posBufferOverlay = createFloatBuffer(posOverlay)
-        val texBufferOverlay = createFloatBuffer(overlayTex)
-
-        // Get handles.
-        GLES20.glUseProgram(cameraProgram)
-        aPosCamera = GLES20.glGetAttribLocation(cameraProgram, "aPosition")
-        aTexCamera = GLES20.glGetAttribLocation(cameraProgram, "aTexCoord")
-        uSTMatrixCamera = GLES20.glGetUniformLocation(cameraProgram, "uSTMatrix")
-        uTextureOesCamera = GLES20.glGetUniformLocation(cameraProgram, "sTextureOES")
-
-        GLES20.glUseProgram(overlayProgram)
-        aPosOverlay = GLES20.glGetAttribLocation(overlayProgram, "aPosition")
-        aTexOverlay = GLES20.glGetAttribLocation(overlayProgram, "aTexCoord")
-        uTextureOverlay = GLES20.glGetUniformLocation(overlayProgram, "sTexture2D")
-
-        GLES20.glUseProgram(0)
-        GLES20.glViewport(0, 0, outputWidth, outputHeight)
+        val ready = java.util.concurrent.CountDownLatch(1)
+        var initError: Throwable? = null
+        var posBufferCamera: java.nio.FloatBuffer? = null
+        var texBufferCamera: java.nio.FloatBuffer? = null
+        var posBufferOverlay: java.nio.FloatBuffer? = null
+        var texBufferOverlay: java.nio.FloatBuffer? = null
 
         running = true
-        renderThread = Thread {
-            renderLoop(posBufferCamera, texBufferCamera, posBufferOverlay, texBufferOverlay)
-        }.also { it.start() }
+        renderThread = Thread({
+            try {
+                eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+                if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
+                    throw IllegalStateException("eglGetDisplay failed")
+                }
+                val version = IntArray(2)
+                if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
+                    throw IllegalStateException("eglInitialize failed")
+                }
+                eglConfig = chooseEglConfig(eglDisplay)
+                eglContext = createEglContext(eglDisplay, eglConfig)
+                eglSurface = createEglWindowSurface(eglDisplay, eglConfig, outputSurface)
+
+                if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                    throw IllegalStateException("eglMakeCurrent failed")
+                }
+
+                externalTextureId = createExternalTexture()
+                cameraSurfaceTexture = SurfaceTexture(externalTextureId).also { st ->
+                    st.setDefaultBufferSize(outputWidth, outputHeight)
+                    st.setOnFrameAvailableListener {
+                        synchronized(frameLock) {
+                            frameAvailable = true
+                            frameLock.notifyAll()
+                        }
+                    }
+                }
+
+                cameraProgram = createCameraProgram()
+                overlayProgram = createOverlayProgram()
+                setupOverlayTexture()
+
+                GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+                GLES20.glEnable(GLES20.GL_BLEND)
+                GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+                GLES20.glClearColor(0f, 0f, 0f, 1f)
+
+                posBufferCamera = createFloatBuffer(
+                    floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
+                )
+                texBufferCamera = createFloatBuffer(
+                    floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
+                )
+                posBufferOverlay = createFloatBuffer(
+                    floatArrayOf(
+                        -1f, if (overlayBottom) -1f else overlayTopNdc,
+                        1f, if (overlayBottom) -1f else overlayTopNdc,
+                        -1f, overlayTopNdc,
+                        1f, overlayTopNdc
+                    )
+                )
+                texBufferOverlay = createFloatBuffer(
+                    floatArrayOf(
+                        0f, if (overlayBottom) 1f else 0f,
+                        1f, if (overlayBottom) 1f else 0f,
+                        0f, if (overlayBottom) 0f else 1f,
+                        1f, if (overlayBottom) 0f else 1f
+                    )
+                )
+
+                GLES20.glUseProgram(cameraProgram)
+                aPosCamera = GLES20.glGetAttribLocation(cameraProgram, "aPosition")
+                aTexCamera = GLES20.glGetAttribLocation(cameraProgram, "aTexCoord")
+                uSTMatrixCamera = GLES20.glGetUniformLocation(cameraProgram, "uSTMatrix")
+                uTextureOesCamera = GLES20.glGetUniformLocation(cameraProgram, "sTextureOES")
+
+                GLES20.glUseProgram(overlayProgram)
+                aPosOverlay = GLES20.glGetAttribLocation(overlayProgram, "aPosition")
+                aTexOverlay = GLES20.glGetAttribLocation(overlayProgram, "aTexCoord")
+                uTextureOverlay = GLES20.glGetUniformLocation(overlayProgram, "sTexture2D")
+                GLES20.glUseProgram(0)
+                GLES20.glViewport(0, 0, outputWidth, outputHeight)
+
+                ready.countDown()
+                renderLoop(
+                    posBufferCamera!!,
+                    texBufferCamera!!,
+                    posBufferOverlay!!,
+                    texBufferOverlay!!
+                )
+            } catch (t: Throwable) {
+                initError = t
+                Log.e(TAG, "GL init/render failed: ${t.message}", t)
+                running = false
+                ready.countDown()
+            }
+        }, "dashcam-gl").also { it.start() }
+
+        if (!ready.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+            running = false
+            throw IllegalStateException("GL render thread init timed out")
+        }
+        initError?.let { throw it }
+        if (cameraSurfaceTexture == null) {
+            throw IllegalStateException("GL SurfaceTexture was not created")
+        }
     }
 
     private fun renderLoop(
@@ -197,13 +217,18 @@ class OsdGlRenderer(
         posBufferOverlay: java.nio.FloatBuffer,
         texBufferOverlay: java.nio.FloatBuffer
     ) {
+        // Ensure this thread owns the context for the whole loop.
+        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+            Log.e(TAG, "eglMakeCurrent failed on render thread")
+            return
+        }
         val stMatrix = FloatArray(16)
         while (running) {
             var shouldRender: Boolean
             synchronized(frameLock) {
                 while (!frameAvailable && running) {
                     try {
-                        frameLock.wait()
+                        frameLock.wait(100)
                     } catch (_: InterruptedException) {
                         // ignore
                     }

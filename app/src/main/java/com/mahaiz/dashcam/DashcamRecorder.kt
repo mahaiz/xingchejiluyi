@@ -95,7 +95,8 @@ class DashcamRecorder(
         overheatHandled.set(false)
         segmentFinalized.set(false)
         released.set(false)
-        onStateChanged(State(true, lens, sessionResolution))
+        // Do NOT mark recording-active until MediaRecorder.start() succeeds.
+        // Premature true + auto-resume caused HyperOS relaunch crash loops.
 
         cameraThread = HandlerThread("dashcam-camera").also { it.start() }
         cameraHandler = cameraThread?.looper?.let { Handler(it) }
@@ -111,6 +112,7 @@ class DashcamRecorder(
                 prefs.lastStopReason = StopReason.SYSTEM_ERROR
                 stopAndRelease()
                 onStateChanged(State(false, lens, sessionResolution))
+                onUserNotice("录像启动失败：${t.message ?: t.javaClass.simpleName}")
             }
         }
     }
@@ -226,6 +228,10 @@ class DashcamRecorder(
 
         setupCameraForCurrentLens()
         recorder!!.start()
+        // Only now is the session truly recording.
+        prefs.lastWasRecordingActive = true
+        prefs.lastStopReason = StopReason.UNEXPECTED
+        onStateChanged(State(true, lens, sessionResolution))
         Log.i(TAG, "recording started lens=$lens res=${sessionResolution.id} hevc=$usingHevc silent=${prefs.silent}")
 
         segmentLoopJob = scope.launch {

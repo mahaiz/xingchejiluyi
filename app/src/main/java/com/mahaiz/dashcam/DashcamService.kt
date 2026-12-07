@@ -73,23 +73,33 @@ class DashcamService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: ACTION_START_RECORDING
+        // Critical: a null intent (START_STICKY restart after kill) must NOT auto-start recording.
+        // That previously caused relaunch crash loops on HyperOS.
+        val action = intent?.action
+        if (action == null) {
+            Log.i(TAG, "onStartCommand with null intent; staying idle")
+            return if (isRecordingInternal) START_STICKY else START_NOT_STICKY
+        }
         when (action) {
             ACTION_START_RECORDING -> startRecordingFromIntent(intent)
             ACTION_STOP_RECORDING -> stopRecording()
             ACTION_LOCK_CURRENT -> recorder?.lockNow()
             ACTION_SWITCH_LENS -> {
-                val id = intent?.getStringExtra(EXTRA_LENS_ID)
+                val id = intent.getStringExtra(EXTRA_LENS_ID)
                 val lensId = id?.let { LensId.values().firstOrNull { v -> v.id == it } } ?: LensId.MAIN
                 switchLens(lensId)
             }
             ACTION_RECOVER_SEGMENTS -> {
                 thread(name = "dashcam-recovery-manual") {
-                    SegmentRecovery(this, prefs).scanAndRecover()
+                    try {
+                        SegmentRecovery(this, prefs).scanAndRecover()
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "manual recovery failed: ${t.message}", t)
+                    }
                 }
             }
         }
-        return START_STICKY
+        return if (isRecordingInternal) START_STICKY else START_NOT_STICKY
     }
 
     private fun startRecordingFromIntent(intent: Intent?) {
@@ -98,32 +108,68 @@ class DashcamService : Service() {
             ?: LensId.MAIN
         currentLensInternal = lensId
         currentResolutionInternal = prefs.resolutionMode
+
+        // Enter foreground ASAP for Android 14+/16 FGS rules, but do not claim
+        // lastWasRecordingActive until MediaRecorder.start() succeeds.
         isRecordingInternal = true
-
-        prefs.lastWasRecordingActive = true
-        prefs.lastStopReason = StopReason.UNEXPECTED
-
-        startForegroundWithState()
-
-        recorder = DashcamRecorder(
-            context = this,
-            prefs = prefs,
-            initialLens = lensId,
-            resolutionMode = prefs.resolutionMode,
-            onStateChanged = {
-                isRecordingInternal = it.isRecording
-                currentLensInternal = it.lens
-                currentResolutionInternal = it.resolution
-                startForegroundWithState()
-            },
-            onUserNotice = { msg ->
-                mainHandler.post {
-                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                    startForegroundWithState(extraText = msg)
-                }
+        try {
+            startForegroundWithState()
+        } catch (t: Throwable) {
+            Log.e(TAG, "startForeground failed: ${t.message}", t)
+            isRecordingInternal = false
+            prefs.lastWasRecordingActive = false
+            mainHandler.post {
+                Toast.makeText(this, "无法进入前台服务：${t.message}", Toast.LENGTH_LONG).show()
             }
-        )
-        recorder?.start()
+            stopSelf()
+            return
+        }
+
+        try {
+            recorder = DashcamRecorder(
+                context = this,
+                prefs = prefs,
+                initialLens = lensId,
+                resolutionMode = prefs.resolutionMode,
+                onStateChanged = {
+                    isRecordingInternal = it.isRecording
+                    currentLensInternal = it.lens
+                    currentResolutionInternal = it.resolution
+                    try {
+                        startForegroundWithState()
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "update foreground failed: ${t.message}")
+                    }
+                    if (!it.isRecording) {
+                        // Allow process to settle; UI will restart idle preview.
+                        stopSelf()
+                    }
+                },
+                onUserNotice = { msg ->
+                    mainHandler.post {
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        try {
+                            startForegroundWithState(extraText = msg)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            )
+            recorder?.start()
+        } catch (t: Throwable) {
+            Log.e(TAG, "recorder start failed: ${t.message}", t)
+            isRecordingInternal = false
+            prefs.lastWasRecordingActive = false
+            prefs.lastStopReason = StopReason.SYSTEM_ERROR
+            mainHandler.post {
+                Toast.makeText(this, "录像启动失败：${t.message}", Toast.LENGTH_LONG).show()
+            }
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Throwable) {
+            }
+            stopSelf()
+        }
     }
 
     private fun switchLens(lens: LensId) {
