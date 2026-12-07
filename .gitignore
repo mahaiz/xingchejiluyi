@@ -1,0 +1,13 @@
+.gradle/
+.idea/
+build/
+local.properties
+captures/
+
+# Android SDK / local toolchains (never commit)
+android-sdk/
+
+# Local Gradle distribution used during bootstrapping
+gradle-8.7/
+gradle-8.7-bin.zip
+
