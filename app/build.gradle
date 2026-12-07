@@ -3,6 +3,16 @@ plugins {
     id "org.jetbrains.kotlin.android"
 }
 
+def envStoreFile = System.getenv("DASHCAM_STORE_FILE")
+def envStorePassword = System.getenv("DASHCAM_STORE_PASSWORD")
+def envKeyAlias = System.getenv("DASHCAM_KEY_ALIAS")
+def envKeyPassword = System.getenv("DASHCAM_KEY_PASSWORD")
+def hasReleaseSigning = envStoreFile &&
+        envStorePassword &&
+        envKeyAlias &&
+        envKeyPassword &&
+        file(envStoreFile).exists()
+
 android {
     namespace "com.mahaiz.dashcam"
     compileSdk 35
@@ -11,19 +21,37 @@ android {
         applicationId "com.mahaiz.dashcam"
         minSdk 26
         targetSdk 35
-        versionCode 1
-        versionName "1.0"
+        versionCode 2
+        versionName "1.0.1"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(envStoreFile)
+                storePassword envStorePassword
+                keyAlias envKeyAlias
+                keyPassword envKeyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
             minifyEnabled false
+            debuggable false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+        }
+        debug {
+            debuggable true
         }
     }
 
@@ -53,4 +81,3 @@ dependencies {
 
     implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1"
 }
-

@@ -46,8 +46,10 @@ class OsdGlRenderer(
     private var running = false
     private var renderThread: Thread? = null
 
-    private val externalTextureId: Int
-    private val cameraSurfaceTexture: SurfaceTexture
+    // Must be created only after eglMakeCurrent — glGenTextures without a current
+    // context can native-crash on HyperOS / Xiaomi (matches 闪退 reports).
+    private var externalTextureId: Int = 0
+    private var cameraSurfaceTexture: SurfaceTexture? = null
 
     // EGL
     private lateinit var eglDisplay: EGLDisplay
@@ -78,16 +80,6 @@ class OsdGlRenderer(
     private var overlayTopNdc: Float = 0f
 
     init {
-        externalTextureId = createExternalTexture()
-        cameraSurfaceTexture = SurfaceTexture(externalTextureId)
-        cameraSurfaceTexture.setDefaultBufferSize(outputWidth, outputHeight)
-        cameraSurfaceTexture.setOnFrameAvailableListener {
-            synchronized(frameLock) {
-                frameAvailable = true
-                frameLock.notifyAll()
-            }
-        }
-
         val overlayHeightPx = (outputHeight * 0.16f).toInt().coerceAtLeast(120)
         overlayBitmap = Bitmap.createBitmap(outputWidth, overlayHeightPx, Bitmap.Config.ARGB_8888)
         overlayPaint.color = Color.WHITE
@@ -102,7 +94,10 @@ class OsdGlRenderer(
         overlayBitmap.eraseColor(Color.TRANSPARENT)
     }
 
-    fun getCameraSurfaceTexture(): SurfaceTexture = cameraSurfaceTexture
+    fun getCameraSurfaceTexture(): SurfaceTexture {
+        return cameraSurfaceTexture
+            ?: throw IllegalStateException("OsdGlRenderer.start() must be called before camera setup")
+    }
 
     fun start() {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -120,6 +115,18 @@ class OsdGlRenderer(
 
         if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
             throw IllegalStateException("eglMakeCurrent failed")
+        }
+
+        // Create OES texture + SurfaceTexture only with a current EGL context.
+        externalTextureId = createExternalTexture()
+        cameraSurfaceTexture = SurfaceTexture(externalTextureId).also { st ->
+            st.setDefaultBufferSize(outputWidth, outputHeight)
+            st.setOnFrameAvailableListener {
+                synchronized(frameLock) {
+                    frameAvailable = true
+                    frameLock.notifyAll()
+                }
+            }
         }
 
         cameraProgram = createCameraProgram()
@@ -206,8 +213,9 @@ class OsdGlRenderer(
             }
             if (!shouldRender) continue
 
-            cameraSurfaceTexture.updateTexImage()
-            cameraSurfaceTexture.getTransformMatrix(stMatrix)
+            val st = cameraSurfaceTexture ?: continue
+            st.updateTexImage()
+            st.getTransformMatrix(stMatrix)
 
             // Update OSD texture if needed.
             val osd = currentOsd.get()
@@ -472,7 +480,11 @@ class OsdGlRenderer(
             EGL14.eglTerminate(eglDisplay)
         } catch (_: Throwable) {
         }
-        cameraSurfaceTexture.release()
+        try {
+            cameraSurfaceTexture?.release()
+        } catch (_: Throwable) {
+        }
+        cameraSurfaceTexture = null
         outputSurface.release()
     }
 }

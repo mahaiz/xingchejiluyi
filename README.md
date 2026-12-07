@@ -9,14 +9,24 @@ export ANDROID_SDK_ROOT=/path/to/android-sdk   # if needed
 ./gradlew assembleDebug
 ```
 
-Debug APK:
+Debug APK (debuggable=true — HyperOS may restrict):
 
 - `app/build/outputs/apk/debug/app-debug.apk`
+
+Release APK (debuggable=false; requires local signing env, never commit keystore):
+
+```bash
+# Provide a private upload keystore via env (example names):
+# DASHCAM_STORE_FILE / DASHCAM_STORE_PASSWORD / DASHCAM_KEY_ALIAS / DASHCAM_KEY_PASSWORD
+./gradlew assembleRelease
+```
+
+- `app/build/outputs/apk/release/app-release.apk`
 
 Install on device:
 
 ```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
 ## Notes

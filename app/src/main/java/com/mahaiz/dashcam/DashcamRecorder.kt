@@ -16,6 +16,7 @@ import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,9 +24,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
@@ -83,6 +86,9 @@ class DashcamRecorder(
     private val loggedStabilization = AtomicBoolean(false)
     private val segmentFinalized = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
+
+    /** Signaled when MediaRecorder finishes switching to the next output file. */
+    private val nextFileStarted = AtomicReference<CompletableDeferred<Unit>?>(null)
 
     fun start() {
         stopRequested = false
@@ -241,19 +247,17 @@ class DashcamRecorder(
                 val nextResolution = sessionResolution
                 val nextTempFile = storage.createTempFile(nextKey)
 
-                try {
-                    recorder?.setNextOutputFile(nextTempFile)
-                } catch (t: Throwable) {
-                    Log.w(TAG, "setNextOutputFile failed: ${t.message}")
-                    stopRequested = true
-                    break
-                }
-
                 val prevKey = currentSegmentKey
                 val prevTemp = currentSegmentTempFile
                 val prevLens = currentSegmentLens
                 val prevRes = currentSegmentResolution
                 val prevMeta = currentSegmentMeta
+
+                val switched = switchToNextOutputFile(nextTempFile)
+                if (!switched) {
+                    stopRequested = true
+                    break
+                }
 
                 lastCompletedSegmentKey = prevKey
                 currentSegmentKey = nextKey
@@ -262,9 +266,9 @@ class DashcamRecorder(
                 currentSegmentResolution = nextResolution
                 writeCurrentMeta(nextKey)
 
+                // Previous file is finalized by MediaRecorder only after NEXT_OUTPUT_FILE_STARTED.
                 if (prevKey != null && prevTemp != null) {
                     launch {
-                        delay(1500)
                         val displayName = storage.fileNameForSegment(prevKey, prevLens, prevRes)
                         storage.finalizeSegmentToMediaStore(prevTemp, displayName, prevMeta)
                     }
@@ -322,18 +326,16 @@ class DashcamRecorder(
         val nextKey = nowSegmentKey()
         val nextTempFile = storage.createTempFile(nextKey)
 
-        try {
-            recorder?.setNextOutputFile(nextTempFile)
-        } catch (t: Throwable) {
-            Log.w(TAG, "forceNewSegmentForLensSwitch setNextOutputFile failed: ${t.message}")
-            return
-        }
-
         val prevKey = currentKey
         val prevTemp = currentTemp
         val prevLens = currentSegmentLens
         val prevRes = currentSegmentResolution
         val prevMeta = currentSegmentMeta
+
+        if (!switchToNextOutputFile(nextTempFile)) {
+            Log.w(TAG, "forceNewSegmentForLensSwitch setNextOutputFile failed")
+            return
+        }
 
         lastCompletedSegmentKey = prevKey
         currentSegmentKey = nextKey
@@ -342,9 +344,32 @@ class DashcamRecorder(
         writeCurrentMeta(nextKey)
 
         scope.launch {
-            delay(1500)
             val displayName = storage.fileNameForSegment(prevKey, prevLens, prevRes)
             storage.finalizeSegmentToMediaStore(prevTemp, displayName, prevMeta)
+        }
+    }
+
+    /**
+     * Switch MediaRecorder output and wait until the previous file is closed.
+     * Copying before MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED often yields unplayable MP4s.
+     */
+    private suspend fun switchToNextOutputFile(nextTempFile: File): Boolean {
+        val waiter = CompletableDeferred<Unit>()
+        nextFileStarted.set(waiter)
+        return try {
+            recorder?.setNextOutputFile(nextTempFile)
+            val ok = withTimeoutOrNull(5_000L) { waiter.await() } != null
+            if (!ok) {
+                Log.w(TAG, "Timed out waiting for NEXT_OUTPUT_FILE_STARTED; publishing anyway after short settle")
+                delay(500)
+            }
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "setNextOutputFile failed: ${t.message}")
+            nextFileStarted.getAndSet(null)?.completeExceptionally(t)
+            false
+        } finally {
+            nextFileStarted.compareAndSet(waiter, null)
         }
     }
 
@@ -457,11 +482,11 @@ class DashcamRecorder(
     private fun applyHdrIfSupported(characteristics: CameraCharacteristics, builder: CaptureRequest.Builder) {
         val sceneModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
         val hdrSupported = sceneModes?.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR) == true
+        // Do NOT force SCENE_MODE_HDR on the video path yet: on several OEMs (incl. Xiaomi)
+        // it can be ignored, drop frames, or destabilize the session. Log capability only;
+        // enable after Xiaomi 13 CaptureResult verification proves it is safe.
         if (hdrSupported) {
-            // Standard path only; if it causes drops on device, CaptureResult logs help diagnose.
-            builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_USE_SCENE_MODE)
-            builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_HDR)
-            Log.i(TAG, "WDR/HDR: requesting CONTROL_SCENE_MODE_HDR")
+            Log.i(TAG, "WDR/HDR: SCENE_MODE_HDR available but left OFF pending device verification")
         } else {
             Log.i(TAG, "WDR/HDR: SCENE_MODE_HDR not available; left off")
         }
@@ -555,6 +580,13 @@ class DashcamRecorder(
         recorder.setVideoEncodingBitRate((w * h * 5 / 100).coerceAtLeast(3_000_000))
         recorder.setOrientationHint(0)
         recorder.setOutputFile(outputFile.absolutePath)
+        recorder.setOnInfoListener { _, what, _ ->
+            // 802 == MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED
+            if (what == MediaRecorder.MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED) {
+                Log.i(TAG, "NEXT_OUTPUT_FILE_STARTED")
+                nextFileStarted.getAndSet(null)?.complete(Unit)
+            }
+        }
 
         try {
             recorder.prepare()
@@ -579,6 +611,11 @@ class DashcamRecorder(
             recorder.setVideoEncodingBitRate((w * h * 5 / 100).coerceAtLeast(3_000_000))
             recorder.setOrientationHint(0)
             recorder.setOutputFile(outputFile.absolutePath)
+            recorder.setOnInfoListener { _, what, _ ->
+                if (what == MediaRecorder.MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED) {
+                    nextFileStarted.getAndSet(null)?.complete(Unit)
+                }
+            }
             recorder.prepare()
             onUserNotice("设备不支持 HEVC，已回退 H.264")
         }
