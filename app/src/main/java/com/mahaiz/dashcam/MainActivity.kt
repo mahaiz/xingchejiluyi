@@ -85,18 +85,24 @@ class MainActivity : AppCompatActivity() {
         setupLensSpinner()
         refreshUiFromService()
 
-        // 异常退出后自动恢复（用户主动停止不恢复）。
-        pendingAutoResume = prefs.lastWasRecordingActive && prefs.lastStopReason != StopReason.USER
-        if (pendingAutoResume) {
-            val missing = requiredPermissions.filter {
-                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        // 启动时先扫描修复未闭合 MP4，再决定是否自动恢复录制。
+        Thread {
+            try {
+                val summary = SegmentRecovery(this, prefs).scanAndRecover()
+                runOnUiThread {
+                    if (summary.repaired > 0 || summary.published > 0) {
+                        Toast.makeText(
+                            this,
+                            "已恢复录像片段：修复 ${summary.repaired} / 发布 ${summary.published}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    maybeAutoResumeRecording()
+                }
+            } catch (_: Throwable) {
+                runOnUiThread { maybeAutoResumeRecording() }
             }
-            if (missing.isEmpty()) {
-                startDashcam(selectedLensId())
-            } else {
-                requestPermissionsLauncher.launch(missing.toTypedArray())
-            }
-        }
+        }.start()
 
         startButton.setOnClickListener {
             val lens = selectedLensId()
@@ -162,6 +168,20 @@ class MainActivity : AppCompatActivity() {
         val idx = lensSpinner.selectedItemPosition
         val lenses = listOf(LensId.MAIN, LensId.ULTRA_WIDE, LensId.TELE, LensId.FRONT)
         return lenses.getOrNull(idx) ?: LensId.MAIN
+    }
+
+    private fun maybeAutoResumeRecording() {
+        // 异常退出后自动恢复（用户主动停止不恢复）。
+        pendingAutoResume = prefs.lastWasRecordingActive && prefs.lastStopReason != StopReason.USER
+        if (!pendingAutoResume) return
+        val missing = requiredPermissions.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            startDashcam(selectedLensId())
+        } else {
+            requestPermissionsLauncher.launch(missing.toTypedArray())
+        }
     }
 
     private fun startDashcam(lens: LensId) {

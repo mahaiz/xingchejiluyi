@@ -31,12 +31,23 @@ class SegmentStorageManager(
         private const val DEFAULT_SYSTEM_RESERVED_BYTES: Long = 5L * 1024L * 1024L * 1024L
     }
 
-    private val tempDir: File =
-        File(context.cacheDir, TEMP_DIR_NAME).apply { if (!exists()) mkdirs() }
+    // Use filesDir (not cacheDir) so incomplete segments survive process death for recovery.
+    private val tempDirInternal: File =
+        File(context.filesDir, TEMP_DIR_NAME).apply { if (!exists()) mkdirs() }
+
+    fun tempDir(): File = tempDirInternal
 
     fun createTempFile(segmentKey: String): File {
-        // 只用于临时写入，不直接暴露给用户。
-        return File(tempDir, "segment_$segmentKey.mp4")
+        // 只用于临时写入，不直接暴露给用户；崩溃后由 SegmentRecovery 扫描修复。
+        return File(tempDirInternal, "segment_$segmentKey.mp4")
+    }
+
+    fun metaFileForSegment(segmentKey: String): File {
+        return File(tempDirInternal, "segment_$segmentKey.json")
+    }
+
+    fun writeSegmentMeta(meta: SegmentMeta) {
+        SegmentMeta.write(metaFileForSegment(meta.segmentKey), meta)
     }
 
     fun fileNameForSegment(segmentKey: String, lens: LensId, resolutionMode: ResolutionMode): String {
@@ -89,13 +100,36 @@ class SegmentStorageManager(
                 context.contentResolver.update(uri, values, null, null)
             }
 
-            // 临时文件清理
+            // 临时文件清理（含 sidecar）
             tempFile.delete()
+            val keyGuess = tempFile.name
+                .removePrefix("segment_")
+                .removeSuffix(".mp4")
+                .removeSuffix("_repaired")
+            metaFileForSegment(keyGuess).delete()
             return uri
         } catch (t: Throwable) {
             Log.w(TAG, "copyTempToMediaStore failed: ${t.message}")
             return null
         }
+    }
+
+    /**
+     * Finalize a just-closed temp segment: repair if needed, then publish to MediaStore.
+     */
+    fun finalizeSegmentToMediaStore(
+        tempFile: File,
+        displayName: String,
+        meta: SegmentMeta?,
+    ): Uri? {
+        val repaired = Mp4Repair.repairIfNeeded(tempFile, meta)
+        Log.i(TAG, "finalize ${tempFile.name}: ${repaired.message}")
+        val playable = repaired.playableFile ?: return null
+        val uri = copyTempToMediaStore(playable, displayName)
+        if (uri != null && playable != tempFile) {
+            tempFile.delete()
+        }
+        return uri
     }
 
     /**

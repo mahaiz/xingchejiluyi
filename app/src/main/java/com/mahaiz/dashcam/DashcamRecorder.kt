@@ -8,9 +8,9 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
-import android.hardware.camera2.params.StreamConfigurationMap
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.MediaRecorder
-import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -23,12 +23,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
-import kotlin.coroutines.resumeWithException
 import java.io.File
 import java.util.Locale
-import kotlin.math.abs
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.coroutines.suspendCoroutine
 
 /**
  * V1 核心：Camera2 + MediaRecorder 录制循环、OSD 烧录、循环删除与锁定文件保留。
@@ -39,8 +39,9 @@ class DashcamRecorder(
     initialLens: LensId,
     private val resolutionMode: ResolutionMode,
     private val onStateChanged: (State) -> Unit,
+    private val onUserNotice: (String) -> Unit = {},
 ) {
-    data class State(val isRecording: Boolean, val lens: LensId)
+    data class State(val isRecording: Boolean, val lens: LensId, val resolution: ResolutionMode)
 
     @Volatile
     private var lens: LensId = initialLens
@@ -59,6 +60,7 @@ class DashcamRecorder(
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
+    private var activeCameraId: String? = null
 
     private var recorder: MediaRecorder? = null
     private var renderer: OsdGlRenderer? = null
@@ -70,13 +72,24 @@ class DashcamRecorder(
     private var currentSegmentTempFile: File? = null
     private var currentSegmentLens: LensId = initialLens
     private var currentSegmentResolution: ResolutionMode = resolutionMode
+    private var currentSegmentMeta: SegmentMeta? = null
+    private var usingHevc: Boolean = true
 
+    private var sessionResolution: ResolutionMode = resolutionMode
     private var currentResolutionWidth: Int = resolutionMode.width
     private var currentResolutionHeight: Int = resolutionMode.height
 
+    private val overheatHandled = AtomicBoolean(false)
+    private val loggedStabilization = AtomicBoolean(false)
+    private val segmentFinalized = AtomicBoolean(false)
+    private val released = AtomicBoolean(false)
+
     fun start() {
         stopRequested = false
-        onStateChanged(State(true, lens))
+        overheatHandled.set(false)
+        segmentFinalized.set(false)
+        released.set(false)
+        onStateChanged(State(true, lens, sessionResolution))
 
         cameraThread = HandlerThread("dashcam-camera").also { it.start() }
         cameraHandler = cameraThread?.looper?.let { Handler(it) }
@@ -87,12 +100,11 @@ class DashcamRecorder(
             } catch (_: CancellationException) {
                 // ignore
             } catch (t: Throwable) {
-                Log.e("DashcamRecorder", "runRecordingLoop failed: ${t.message}", t)
-                // 发生系统级错误，尽量把状态留给异常恢复扫描
+                Log.e(TAG, "runRecordingLoop failed: ${t.message}", t)
                 prefs.lastWasRecordingActive = false
                 prefs.lastStopReason = StopReason.SYSTEM_ERROR
-                stopAndRelease(byUser = false)
-                onStateChanged(State(false, lens))
+                stopAndRelease()
+                onStateChanged(State(false, lens, sessionResolution))
             }
         }
     }
@@ -102,8 +114,10 @@ class DashcamRecorder(
         prefs.lastWasRecordingActive = false
         prefs.lastStopReason = reason
         scope.launch {
-            stopAndRelease(byUser = byUser)
-            onStateChanged(State(false, lens))
+            segmentLoopJob?.cancel()
+            finalizeCurrentSegmentQuietly()
+            stopAndRelease()
+            onStateChanged(State(false, lens, sessionResolution))
         }
     }
 
@@ -112,44 +126,83 @@ class DashcamRecorder(
         currentSegmentKey?.let { set.add(it) }
         lastCompletedSegmentKey?.let { set.add(it) }
         prefs.lockedSegments = set
+        Log.i(TAG, "lockNow current=$currentSegmentKey last=$lastCompletedSegmentKey")
     }
 
     fun switchLens(newLens: LensId) {
         lens = newLens
-        onStateChanged(State(true, lens))
+        onStateChanged(State(true, lens, sessionResolution))
         scope.launch {
             try {
-                // 不强制立刻停止 MediaRecorder；只做 Camera2 输出重配。
                 setupCameraForCurrentLens()
-                // 触发一次“新段”边界：让上一段文件名/OSD语义更贴近镜头切换。
                 forceNewSegmentForLensSwitch()
             } catch (t: Throwable) {
-                Log.w("DashcamRecorder", "switchLens failed: ${t.message}")
+                Log.w(TAG, "switchLens failed: ${t.message}")
+            }
+        }
+    }
+
+    /**
+     * V1 过热：先尝试 4K→1080P；已是 1080P 则暂停并提示。
+     */
+    fun handleOverheat() {
+        if (!overheatHandled.compareAndSet(false, true)) return
+        scope.launch {
+            if (sessionResolution == ResolutionMode.F4K) {
+                Log.w(TAG, "Overheat: downgrading 4K -> 1080p")
+                onUserNotice("车内过热：已降到 1080P 继续录像")
+                prefs.lastStopReason = StopReason.OVERHEAT
+                // Soft restart at 1080p without clearing "was recording" so auto-resume stays meaningful if killed mid-switch.
+                stopRequested = true
+                segmentLoopJob?.cancel()
+                finalizeCurrentSegmentQuietly()
+                stopAndRelease()
+                sessionResolution = ResolutionMode.F1080
+                currentResolutionWidth = sessionResolution.width
+                currentResolutionHeight = sessionResolution.height
+                stopRequested = false
+                segmentFinalized.set(false)
+                released.set(false)
+                overheatHandled.set(false)
+                // Recreate camera thread after stopAndRelease quit it.
+                cameraThread = HandlerThread("dashcam-camera").also { it.start() }
+                cameraHandler = cameraThread?.looper?.let { Handler(it) }
+                onStateChanged(State(true, lens, sessionResolution))
+                try {
+                    runRecordingLoop()
+                } catch (t: Throwable) {
+                    Log.e(TAG, "restart after overheat failed: ${t.message}", t)
+                    prefs.lastWasRecordingActive = false
+                    prefs.lastStopReason = StopReason.OVERHEAT
+                    onStateChanged(State(false, lens, sessionResolution))
+                }
+            } else {
+                Log.w(TAG, "Overheat at 1080p: pausing recording")
+                onUserNotice("车内过热：已暂停录像")
+                requestStop(byUser = false, reason = StopReason.OVERHEAT)
             }
         }
     }
 
     fun onLowMemory() {
-        // 低内存时优先退出录制以保证不崩溃。
         requestStop(byUser = false, reason = StopReason.SYSTEM_ERROR)
     }
 
     private suspend fun runRecordingLoop() {
-        // 1) 先创建首段
+        segmentFinalized.set(false)
         val firstKey = nowSegmentKey()
         currentSegmentKey = firstKey
         currentSegmentLens = lens
-        currentSegmentResolution = resolutionMode
-        currentResolutionWidth = resolutionMode.width
-        currentResolutionHeight = resolutionMode.height
+        currentSegmentResolution = sessionResolution
+        currentResolutionWidth = sessionResolution.width
+        currentResolutionHeight = sessionResolution.height
         currentSegmentTempFile = storage.createTempFile(firstKey)
 
-        // 2) OSD：定位 -> OsdGlRenderer
         val width = currentResolutionWidth
         val height = currentResolutionHeight
 
-        // 先配置 MediaRecorder 再创建 GL 输出 surface。
         setupMediaRecorder(outputFile = currentSegmentTempFile!!)
+        writeCurrentMeta(firstKey)
         val outputSurface = recorder!!.surface
 
         renderer = OsdGlRenderer(
@@ -165,81 +218,101 @@ class DashcamRecorder(
             onOsdUpdate = { data -> renderer?.updateOsd(data) }
         ).also { it.start() }
 
-        // 3) Camera2：输出到 renderer 的 SurfaceTexture
         setupCameraForCurrentLens()
-
-        // 4) 开始编码
         recorder!!.start()
+        Log.i(TAG, "recording started lens=$lens res=${sessionResolution.id} hevc=$usingHevc silent=${prefs.silent}")
 
-        // 5) 分段循环 + 循环删除/锁定保留
         segmentLoopJob = scope.launch {
             val segmentDurationMs = 3L * 60L * 1000L
             while (isActive && !stopRequested) {
                 delay(segmentDurationMs)
 
-                // 空间检查：不满足则停止录制，并“不删除锁定文件”。
                 val canContinue = storage.ensureSpaceOrStop()
                 if (!canContinue) {
                     prefs.lastStopReason = StopReason.FOLDER_FULL
                     prefs.lastWasRecordingActive = false
-                    // 停在当前段并退出
+                    onUserNotice("空间不足：已停止录像（锁定文件不会删除）")
                     stopRequested = true
                     break
                 }
 
                 val nextKey = nowSegmentKey()
                 val nextLens = lens
-                val nextResolution = resolutionMode
+                val nextResolution = sessionResolution
                 val nextTempFile = storage.createTempFile(nextKey)
 
-                // 切换文件：尽量无缝（setNextOutputFile）。
                 try {
                     recorder?.setNextOutputFile(nextTempFile)
                 } catch (t: Throwable) {
-                    Log.w("DashcamRecorder", "setNextOutputFile failed: ${t.message}")
+                    Log.w(TAG, "setNextOutputFile failed: ${t.message}")
                     stopRequested = true
                     break
                 }
 
-                // 记录上一段（用于锁定/复制）
                 val prevKey = currentSegmentKey
                 val prevTemp = currentSegmentTempFile
                 val prevLens = currentSegmentLens
                 val prevRes = currentSegmentResolution
+                val prevMeta = currentSegmentMeta
 
-                // 更新当前段信息
                 lastCompletedSegmentKey = prevKey
                 currentSegmentKey = nextKey
                 currentSegmentTempFile = nextTempFile
                 currentSegmentLens = nextLens
                 currentSegmentResolution = nextResolution
+                writeCurrentMeta(nextKey)
 
-                // 异步把上一段临时文件复制到 MediaStore
                 if (prevKey != null && prevTemp != null) {
                     launch {
-                        delay(1500) // 等关键帧切换后文件更可能完整
+                        delay(1500)
                         val displayName = storage.fileNameForSegment(prevKey, prevLens, prevRes)
-                        storage.copyTempToMediaStore(prevTemp, displayName)
+                        storage.finalizeSegmentToMediaStore(prevTemp, displayName, prevMeta)
                     }
                 }
             }
         }
 
-        // 等待停止
         segmentLoopJob?.join()
+        finalizeCurrentSegmentQuietly()
+        stopAndRelease()
+        onStateChanged(State(false, lens, sessionResolution))
+    }
 
-        // 停止后尝试把最后一段也复制进 MediaStore
-        currentSegmentKey?.let { key ->
-            currentSegmentTempFile?.let { temp ->
-                // 最终段文件可能仍未完全正确关闭，因此复制失败将记录日志。
-                val displayName = storage.fileNameForSegment(key, currentSegmentLens, currentSegmentResolution)
-                storage.copyTempToMediaStore(temp, displayName)
+    private fun finalizeCurrentSegmentQuietly() {
+        if (!segmentFinalized.compareAndSet(false, true)) return
+        val key = currentSegmentKey
+        val temp = currentSegmentTempFile
+        if (key != null && temp != null) {
+            try {
+                recorder?.stop()
+            } catch (_: Throwable) {
+                // Incomplete file — Mp4Repair will attempt moov rebuild.
             }
+            try {
+                recorder?.reset()
+            } catch (_: Throwable) {
+            }
+            val displayName = storage.fileNameForSegment(key, currentSegmentLens, currentSegmentResolution)
+            storage.finalizeSegmentToMediaStore(temp, displayName, currentSegmentMeta)
         }
+        currentSegmentKey = null
+        currentSegmentTempFile = null
+    }
 
-        // 正常退出时释放资源并通知状态。
-        stopAndRelease(byUser = false)
-        onStateChanged(State(false, lens))
+    private fun writeCurrentMeta(segmentKey: String) {
+        val meta = SegmentMeta(
+            segmentKey = segmentKey,
+            lensId = currentSegmentLens.id,
+            resolutionId = currentSegmentResolution.id,
+            width = currentResolutionWidth,
+            height = currentResolutionHeight,
+            fps = 30,
+            videoCodec = if (usingHevc) "hevc" else "avc",
+            hasAudio = !prefs.silent,
+            startedAtMs = System.currentTimeMillis(),
+        )
+        currentSegmentMeta = meta
+        storage.writeSegmentMeta(meta)
     }
 
     private suspend fun forceNewSegmentForLensSwitch() {
@@ -252,7 +325,7 @@ class DashcamRecorder(
         try {
             recorder?.setNextOutputFile(nextTempFile)
         } catch (t: Throwable) {
-            Log.w("DashcamRecorder", "forceNewSegmentForLensSwitch setNextOutputFile failed: ${t.message}")
+            Log.w(TAG, "forceNewSegmentForLensSwitch setNextOutputFile failed: ${t.message}")
             return
         }
 
@@ -260,19 +333,18 @@ class DashcamRecorder(
         val prevTemp = currentTemp
         val prevLens = currentSegmentLens
         val prevRes = currentSegmentResolution
+        val prevMeta = currentSegmentMeta
 
-        // 更新“当前段”元信息（下一次段循环会基于新当前段继续）。
         lastCompletedSegmentKey = prevKey
         currentSegmentKey = nextKey
         currentSegmentTempFile = nextTempFile
         currentSegmentLens = lens
-        // 当前切换不改变分辨率；保持为原 resolutionMode。
+        writeCurrentMeta(nextKey)
 
-        // 异步复制上一段到 MediaStore
         scope.launch {
             delay(1500)
             val displayName = storage.fileNameForSegment(prevKey, prevLens, prevRes)
-            storage.copyTempToMediaStore(prevTemp, displayName)
+            storage.finalizeSegmentToMediaStore(prevTemp, displayName, prevMeta)
         }
     }
 
@@ -282,7 +354,10 @@ class DashcamRecorder(
     }
 
     private suspend fun setupCameraForCurrentLens() {
+        loggedStabilization.set(false)
         val cameraId = selectCameraIdForLens(lens)
+        activeCameraId = cameraId
+        val characteristics = cameraManager.getCameraCharacteristics(cameraId)
         val device = openCamera(cameraId)
 
         val previewSurface = Surface(renderer!!.getCameraSurfaceTexture())
@@ -290,37 +365,39 @@ class DashcamRecorder(
         cameraDevice?.close()
         cameraDevice = device
 
-        // 重新建 session
-        val session = createCaptureSession(
-            device = device,
-            surfaces = listOf(previewSurface)
-        )
-
+        val session = createCaptureSession(device = device, surfaces = listOf(previewSurface))
         captureSession = session
 
         val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
             addTarget(previewSurface)
-
-            // 3A（V1 固定对焦 + AE/AWB 自适应）
             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
             set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-
-            // 视频意图
             set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
-
-            // 帧率：尽量稳定 30fps
             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, android.util.Range(30, 30))
-
-            // OIS/EIS（按 V1 推荐：先检测再启用，禁止强制双开）
-            applyStabilization(characteristics = deviceCameraCharacteristics(device), builder = this)
-
-            // WDR/HDR：仅走标准 Camera2 路径，失败则自动关闭
-            applyHdrIfSupported(characteristics = deviceCameraCharacteristics(device), builder = this)
+            applyStabilization(characteristics, this)
+            applyHdrIfSupported(characteristics, this)
         }
 
-        session.setRepeatingRequest(builder.build(), null, cameraHandler)
+        val callback = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(
+                session: CameraCaptureSession,
+                request: CaptureRequest,
+                result: TotalCaptureResult
+            ) {
+                if (!loggedStabilization.compareAndSet(false, true)) return
+                val ois = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
+                val eis = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
+                val scene = result.get(CaptureResult.CONTROL_SCENE_MODE)
+                Log.i(
+                    TAG,
+                    "CaptureResult cameraId=$cameraId OIS=$ois EIS=$eis SCENE=$scene res=${sessionResolution.id}"
+                )
+            }
+        }
+
+        session.setRepeatingRequest(builder.build(), callback, cameraHandler)
     }
 
     private fun selectCameraIdForLens(lens: LensId): String {
@@ -330,13 +407,11 @@ class DashcamRecorder(
 
         for (id in ids) {
             val c = cameraManager.getCameraCharacteristics(id)
-            val facing = c.get(CameraCharacteristics.LENS_FACING)
-            if (facing == null) continue
-
+            val facing = c.get(CameraCharacteristics.LENS_FACING) ?: continue
             if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
                 front.add(id)
             } else if (facing == CameraCharacteristics.LENS_FACING_BACK) {
-                val focalArray = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS) as? FloatArray
+                val focalArray = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
                 val focal = focalArray?.minOrNull() ?: Float.MAX_VALUE
                 back.add(id to focal)
             }
@@ -345,7 +420,6 @@ class DashcamRecorder(
         return when (lens) {
             LensId.FRONT -> front.firstOrNull() ?: ids.first()
             else -> {
-                // back 按焦距从小到大排序：小=超广角/中=主摄/大=长焦（尽量贴近文档）
                 val sorted = back.sortedBy { it.second }.map { it.first }
                 when (lens) {
                     LensId.ULTRA_WIDE -> sorted.getOrNull(0) ?: ids.first()
@@ -357,37 +431,39 @@ class DashcamRecorder(
         }
     }
 
-    private fun deviceCameraCharacteristics(device: CameraDevice): CameraCharacteristics {
-        // CameraDevice 不暴露 cameraId，这里用打开时 select 的特性会更好；先简化处理：
-        // 直接取第一个可用后续只用于“检测能力键”，不会影响编译。
-        val cameraId = cameraManager.cameraIdList.firstOrNull() ?: throw IllegalStateException("No camera")
-        return cameraManager.getCameraCharacteristics(cameraId)
-    }
-
     private fun applyStabilization(
         characteristics: CameraCharacteristics,
         builder: CaptureRequest.Builder
     ) {
-        val opticalModes = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) as? IntArray
+        val opticalModes = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
         val opticalAvailable = opticalModes?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
 
-        val videoModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) as? IntArray
+        val videoModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
         val eisAvailable = videoModes?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
 
-        // V1：禁止强制双开；优先 OIS
+        // V1：禁止强制双开；主摄/长焦优先 OIS，无 OIS 时用标准 EIS。
         if (opticalAvailable) {
             builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
             builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+            Log.i(TAG, "Stabilization request: OIS=ON EIS=OFF (not forcing both)")
         } else if (eisAvailable) {
             builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+            Log.i(TAG, "Stabilization request: OIS=unavailable EIS=ON")
+        } else {
+            Log.i(TAG, "Stabilization request: none available")
         }
     }
 
     private fun applyHdrIfSupported(characteristics: CameraCharacteristics, builder: CaptureRequest.Builder) {
-        val sceneModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES) as? IntArray
+        val sceneModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
         val hdrSupported = sceneModes?.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR) == true
         if (hdrSupported) {
+            // Standard path only; if it causes drops on device, CaptureResult logs help diagnose.
+            builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_USE_SCENE_MODE)
             builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_HDR)
+            Log.i(TAG, "WDR/HDR: requesting CONTROL_SCENE_MODE_HDR")
+        } else {
+            Log.i(TAG, "WDR/HDR: SCENE_MODE_HDR not available; left off")
         }
     }
 
@@ -440,66 +516,76 @@ class DashcamRecorder(
     }
 
     private fun setupMediaRecorder(outputFile: File) {
-        val recorder = MediaRecorder()
+        val recorder = if (android.os.Build.VERSION.SDK_INT >= 31) {
+            MediaRecorder(context)
+        } else {
+            @Suppress("DEPRECATION")
+            MediaRecorder()
+        }
         this.recorder = recorder
 
         val w = currentResolutionWidth
         val h = currentResolutionHeight
+        val silent = prefs.silent
 
-        if (!prefs.silent) {
+        // MediaRecorder order: sources → format → encoders → size/bitrate → file → prepare
+        // Silent mode: video-only (no audio track). Playback treats this as muted consistently.
+        if (!silent) {
             recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
-            recorder.setAudioEncodingBitRate(96_000)
-            recorder.setAudioSamplingRate(44_100)
-            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
         }
-
         recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
         recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
 
-        // 编码器优先 HEVC；失败回退 H.264
-        val hevcTried = try {
+        usingHevc = true
+        try {
             recorder.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
-            true
         } catch (_: Throwable) {
-            false
-        }
-        if (!hevcTried) {
+            usingHevc = false
             recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+        }
+
+        if (!silent) {
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            recorder.setAudioEncodingBitRate(96_000)
+            recorder.setAudioSamplingRate(44_100)
         }
 
         recorder.setVideoSize(w, h)
         recorder.setVideoFrameRate(30)
-        recorder.setVideoEncodingBitRate((w * h * 5 / 100).coerceAtLeast(3_000_000).toInt())
-
+        recorder.setVideoEncodingBitRate((w * h * 5 / 100).coerceAtLeast(3_000_000))
         recorder.setOrientationHint(0)
         recorder.setOutputFile(outputFile.absolutePath)
 
         try {
             recorder.prepare()
+            Log.i(TAG, "MediaRecorder prepared hevc=$usingHevc silent=$silent ${w}x$h")
         } catch (t: Throwable) {
-            // HEVC 失败回退
-            Log.w("DashcamRecorder", "HEVC prepare failed, fallback to H264: ${t.message}")
+            Log.w(TAG, "HEVC prepare failed, fallback to H264: ${t.message}")
             recorder.reset()
-            this.recorder = recorder
+            usingHevc = false
+            if (!silent) {
+                recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+            }
             recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            recorder.setVideoSize(w, h)
-            recorder.setVideoFrameRate(30)
-            recorder.setVideoEncodingBitRate((w * h * 5 / 100).coerceAtLeast(3_000_000).toInt())
-            recorder.setOrientationHint(0)
-            if (!prefs.silent) {
-                recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+            if (!silent) {
+                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 recorder.setAudioEncodingBitRate(96_000)
                 recorder.setAudioSamplingRate(44_100)
-                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
             }
+            recorder.setVideoSize(w, h)
+            recorder.setVideoFrameRate(30)
+            recorder.setVideoEncodingBitRate((w * h * 5 / 100).coerceAtLeast(3_000_000))
+            recorder.setOrientationHint(0)
             recorder.setOutputFile(outputFile.absolutePath)
             recorder.prepare()
+            onUserNotice("设备不支持 HEVC，已回退 H.264")
         }
     }
 
-    private fun stopAndRelease(byUser: Boolean) {
+    private fun stopAndRelease() {
+        if (!released.compareAndSet(false, true)) return
         stopRequested = true
         segmentLoopJob?.cancel()
         segmentLoopJob = null
@@ -514,7 +600,6 @@ class DashcamRecorder(
             captureSession?.stopRepeating()
         } catch (_: Throwable) {
         }
-
         try {
             captureSession?.close()
         } catch (_: Throwable) {
@@ -526,13 +611,9 @@ class DashcamRecorder(
         } catch (_: Throwable) {
         }
         cameraDevice = null
+        activeCameraId = null
 
-        try {
-            recorder?.stop()
-        } catch (_: Throwable) {
-            // ignore partial segment
-        }
-
+        // stop() may already have been called in finalizeCurrentSegmentQuietly
         try {
             recorder?.release()
         } catch (_: Throwable) {
@@ -552,5 +633,8 @@ class DashcamRecorder(
         cameraThread = null
         cameraHandler = null
     }
-}
 
+    companion object {
+        private const val TAG = "DashcamRecorder"
+    }
+}

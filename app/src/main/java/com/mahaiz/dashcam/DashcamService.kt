@@ -5,21 +5,24 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.Context
 import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
-import android.os.BatteryManager
+import android.os.Looper
+import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import kotlin.concurrent.thread
 
 /**
  * V1 目标：息屏保活录制、前台服务常驻、支持 UI 控制（开始/停止/锁定/镜头切换）。
- *
- * 具体 Camera2 + MediaRecorder 实现委托给 [DashcamRecorder]。
  */
 class DashcamService : Service() {
     private val binder = LocalBinder()
@@ -27,14 +30,19 @@ class DashcamService : Service() {
     private lateinit var prefs: DashcamPrefs
     private var recorder: DashcamRecorder? = null
 
-    private var batteryReceiverRegistered = false
-    private var powerReceiverRegistered = false
+    private var powerReceiver: BroadcastReceiver? = null
+    private var batteryReceiver: BroadcastReceiver? = null
 
     @Volatile
     private var isRecordingInternal: Boolean = false
 
     @Volatile
     private var currentLensInternal: LensId = LensId.MAIN
+
+    @Volatile
+    private var currentResolutionInternal: ResolutionMode = ResolutionMode.F1080
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     val isRecording: Boolean
         get() = isRecordingInternal
@@ -53,6 +61,15 @@ class DashcamService : Service() {
         prefs = DashcamPrefs(this)
         ensureNotificationChannel()
         registerPowerAndBatteryReceivers()
+        // Recover incomplete segments as early as possible.
+        thread(name = "dashcam-recovery") {
+            try {
+                val summary = SegmentRecovery(this, prefs).scanAndRecover()
+                Log.i(TAG, "startup recovery: $summary")
+            } catch (t: Throwable) {
+                Log.w(TAG, "startup recovery failed: ${t.message}", t)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -66,6 +83,11 @@ class DashcamService : Service() {
                 val lensId = id?.let { LensId.values().firstOrNull { v -> v.id == it } } ?: LensId.MAIN
                 switchLens(lensId)
             }
+            ACTION_RECOVER_SEGMENTS -> {
+                thread(name = "dashcam-recovery-manual") {
+                    SegmentRecovery(this, prefs).scanAndRecover()
+                }
+            }
         }
         return START_STICKY
     }
@@ -75,24 +97,30 @@ class DashcamService : Service() {
         val lensId = intent?.getStringExtra(EXTRA_LENS_ID)?.let { id -> LensId.values().firstOrNull { it.id == id } }
             ?: LensId.MAIN
         currentLensInternal = lensId
+        currentResolutionInternal = prefs.resolutionMode
         isRecordingInternal = true
 
-        // 记录用于异常恢复的意图：如果服务被系统杀死，lastStopReason 不会被更新为 USER。
         prefs.lastWasRecordingActive = true
         prefs.lastStopReason = StopReason.UNEXPECTED
 
         startForegroundWithState()
 
-        val resolution = prefs.resolutionMode
         recorder = DashcamRecorder(
             context = this,
             prefs = prefs,
             initialLens = lensId,
-            resolutionMode = resolution,
+            resolutionMode = prefs.resolutionMode,
             onStateChanged = {
                 isRecordingInternal = it.isRecording
                 currentLensInternal = it.lens
+                currentResolutionInternal = it.resolution
                 startForegroundWithState()
+            },
+            onUserNotice = { msg ->
+                mainHandler.post {
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    startForegroundWithState(extraText = msg)
+                }
             }
         )
         recorder?.start()
@@ -118,7 +146,7 @@ class DashcamService : Service() {
         mgr.createNotificationChannel(channel)
     }
 
-    private fun startForegroundWithState() {
+    private fun startForegroundWithState(extraText: String? = null) {
         val mainIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -129,13 +157,13 @@ class DashcamService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_IMMUTABLE else 0)
         )
 
-        val text = if (isRecordingInternal) {
-            "录像中 (${currentLensInternal.label})"
-        } else {
-            when (prefs.lastStopReason) {
+        val text = when {
+            extraText != null -> extraText
+            isRecordingInternal -> "录像中 (${currentLensInternal.label} / ${currentResolutionInternal.id})"
+            else -> when (prefs.lastStopReason) {
                 StopReason.FOLDER_FULL -> "空间不足，已停止录像"
                 StopReason.LOW_BATTERY -> "电量过低，已停止录像"
-                StopReason.OVERHEAT -> "过热保护，已停止录像"
+                StopReason.OVERHEAT -> "过热保护，已停止/降档"
                 else -> "已停止"
             }
         }
@@ -174,15 +202,13 @@ class DashcamService : Service() {
     }
 
     private fun registerPowerAndBatteryReceivers() {
-        // 插电自动录：典型车充场景
-        if (!powerReceiverRegistered) {
-            val receiver = object : BroadcastReceiver() {
+        if (powerReceiver == null) {
+            powerReceiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     if (intent?.action != Intent.ACTION_POWER_CONNECTED) return
                     if (!prefs.autoStartOnPlug) return
                     if (isRecordingInternal) return
 
-                    // 由于录制需要相机权限，若未授权就直接不自动启动。
                     val cameraOk = ContextCompat.checkSelfPermission(
                         this@DashcamService,
                         android.Manifest.permission.CAMERA
@@ -193,7 +219,6 @@ class DashcamService : Service() {
                     ) == android.content.pm.PackageManager.PERMISSION_GRANTED
                     if (!cameraOk || !audioOk) return
 
-                    // 默认使用主摄
                     val startIntent = Intent(this@DashcamService, DashcamService::class.java).apply {
                         action = ACTION_START_RECORDING
                         putExtra(EXTRA_LENS_ID, LensId.MAIN.id)
@@ -201,12 +226,11 @@ class DashcamService : Service() {
                     startRecordingFromIntent(startIntent)
                 }
             }
-            registerReceiver(receiver, IntentFilter(Intent.ACTION_POWER_CONNECTED))
-            powerReceiverRegistered = true
+            registerReceiver(powerReceiver, IntentFilter(Intent.ACTION_POWER_CONNECTED))
         }
 
-        if (!batteryReceiverRegistered) {
-            val receiver = object : BroadcastReceiver() {
+        if (batteryReceiver == null) {
+            batteryReceiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     if (intent?.action != Intent.ACTION_BATTERY_CHANGED) return
                     val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
@@ -219,44 +243,38 @@ class DashcamService : Service() {
                         status == BatteryManager.BATTERY_STATUS_CHARGING ||
                             status == BatteryManager.BATTERY_STATUS_FULL
 
-                    if (isCharging) return
-                    if (pct < 15 && isRecordingInternal) {
+                    if (!isCharging && pct < 15 && isRecordingInternal) {
                         prefs.lastStopReason = StopReason.LOW_BATTERY
                         recorder?.requestStop(byUser = false, reason = StopReason.LOW_BATTERY)
                     }
 
-                    // 过热保护（用电池温度近似热状态）：单位通常为 0.1°C
+                    // Overheat approx via battery temp (0.1°C). Prefer downgrade then pause.
                     val tempTenthsC = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
-                    if (tempTenthsC > 480 && isRecordingInternal) { // >48°C
-                        prefs.lastStopReason = StopReason.OVERHEAT
-                        recorder?.requestStop(byUser = false, reason = StopReason.OVERHEAT)
+                    if (tempTenthsC > 480 && isRecordingInternal) {
+                        Log.w(TAG, "thermal warning batteryTemp=${tempTenthsC / 10.0}C")
+                        recorder?.handleOverheat()
                     }
                 }
             }
-            registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            batteryReceiverRegistered = true
+            registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         }
     }
 
     private fun unregisterReceiversAndListeners() {
-        if (powerReceiverRegistered) {
-            try {
-                // 全量 unregister，因 receiver 实例保存在匿名对象中，直接不处理也不会泄漏太多（但这里做 best-effort）
-            } catch (_: Throwable) {
-            }
-            powerReceiverRegistered = false
+        try {
+            powerReceiver?.let { unregisterReceiver(it) }
+        } catch (_: Throwable) {
         }
-        if (batteryReceiverRegistered) {
-            try {
-            } catch (_: Throwable) {
-            }
-            batteryReceiverRegistered = false
+        powerReceiver = null
+        try {
+            batteryReceiver?.let { unregisterReceiver(it) }
+        } catch (_: Throwable) {
         }
-
-        // 目前不使用 ThermalService，仅使用电池温度近似过热。
+        batteryReceiver = null
     }
 
     companion object {
+        private const val TAG = "DashcamService"
         private const val NOTIF_CHANNEL = "dashcam_recording"
         private const val NOTIF_ID = 1001
 
@@ -264,8 +282,8 @@ class DashcamService : Service() {
         const val ACTION_STOP_RECORDING = "com.mahaiz.dashcam.action.STOP_RECORDING"
         const val ACTION_LOCK_CURRENT = "com.mahaiz.dashcam.action.LOCK_CURRENT"
         const val ACTION_SWITCH_LENS = "com.mahaiz.dashcam.action.SWITCH_LENS"
+        const val ACTION_RECOVER_SEGMENTS = "com.mahaiz.dashcam.action.RECOVER_SEGMENTS"
 
         const val EXTRA_LENS_ID = "lens_id"
     }
 }
-
