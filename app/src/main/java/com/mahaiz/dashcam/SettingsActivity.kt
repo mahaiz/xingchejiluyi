@@ -1,18 +1,17 @@
 package com.mahaiz.dashcam
 
 import android.content.Intent
-import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.widget.Button
-import android.widget.EditText
-import android.widget.Spinner
 import android.widget.ArrayAdapter
+import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.Spinner
 import android.widget.Switch
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.button.MaterialButton
 
 class SettingsActivity : AppCompatActivity() {
     private val prefs by lazy { DashcamPrefs(this) }
@@ -21,21 +20,30 @@ class SettingsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
 
+        val backButton: ImageButton = findViewById(R.id.backButton)
         val autoStartSwitch: Switch = findViewById(R.id.autoStartSwitch)
         val silentSwitch: Switch = findViewById(R.id.silentSwitch)
         val folderLimitEdit: EditText = findViewById(R.id.folderLimitEdit)
         val resolutionSpinner: Spinner = findViewById(R.id.resolutionSpinner)
         val amapKeyEdit: EditText = findViewById(R.id.amapKeyEdit)
-        val guideButton: Button = findViewById(R.id.guideButton)
-        val saveButton: Button = findViewById(R.id.saveButton)
+        val guideButton: MaterialButton = findViewById(R.id.guideButton)
+        val saveButton: MaterialButton = findViewById(R.id.saveButton)
+
+        backButton.setOnClickListener { finish() }
 
         autoStartSwitch.isChecked = prefs.autoStartOnPlug
         silentSwitch.isChecked = prefs.silent
         folderLimitEdit.setText(prefs.folderLimitGb.toString())
 
         val modes = listOf(ResolutionMode.F1080, ResolutionMode.F4K)
-        val resAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, modes.map { it.id })
-        resAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        val labels = modes.map {
+            when (it) {
+                ResolutionMode.F1080 -> "1080P（省电稳妥）"
+                ResolutionMode.F4K -> "4K（更清晰）"
+            }
+        }
+        val resAdapter = ArrayAdapter(this, R.layout.item_spinner_lens, labels)
+        resAdapter.setDropDownViewResource(R.layout.item_spinner_lens)
         resolutionSpinner.adapter = resAdapter
         resolutionSpinner.setSelection(modes.indexOf(prefs.resolutionMode).coerceAtLeast(0))
 
@@ -93,4 +101,3 @@ class SettingsActivity : AppCompatActivity() {
             .show()
     }
 }
-

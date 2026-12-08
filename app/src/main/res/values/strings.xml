@@ -9,7 +9,7 @@
     <string name="settings">设置</string>
     <string name="current_lens">镜头</string>
     <string name="resolution">分辨率</string>
-    <string name="silent">静音</string>
+    <string name="silent">静音录像</string>
     <string name="auto_start_on_plug">插电自动录</string>
     <string name="folder_limit_gb">录像文件夹上限（GB）</string>
     <string name="amap_api_key">高德 Key（可空）</string>
@@ -20,5 +20,19 @@
     <string name="delete">删除</string>
     <string name="confirm_delete">确认删除？删除后无法恢复。</string>
     <string name="unlock">解锁</string>
-</resources>
 
+    <string name="status_ready">预览中 · 点下方红钮开始</string>
+    <string name="status_recording">录像中</string>
+    <string name="status_stopped">已停止</string>
+    <string name="rec_badge">REC</string>
+    <string name="locked_toast">已锁定当前片段</string>
+    <string name="settings_save">保存设置</string>
+    <string name="settings_keep_alive">澎湃 OS 保活引导</string>
+    <string name="settings_section_record">录像</string>
+    <string name="settings_section_storage">存储与地址</string>
+    <string name="settings_section_system">系统</string>
+    <string name="playback_empty">还没有录像片段</string>
+    <string name="playback_selected">已选中</string>
+    <string name="back">返回</string>
+    <string name="amap_key_hint">留空表示不做逆地理</string>
+</resources>

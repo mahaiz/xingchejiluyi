@@ -1,25 +1,31 @@
 package com.mahaiz.dashcam
 
-import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
 import android.content.ContentUris
-import android.widget.ArrayAdapter
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.BaseAdapter
+import android.widget.ImageButton
 import android.widget.ListView
-import android.widget.Button
+import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.button.MaterialButton
 
 class PlaybackActivity : AppCompatActivity() {
     private lateinit var listView: ListView
     private lateinit var videoView: VideoView
-    private lateinit var shareButton: Button
-    private lateinit var deleteButton: Button
-    private lateinit var unlockButton: Button
+    private lateinit var emptyText: TextView
+    private lateinit var shareButton: MaterialButton
+    private lateinit var deleteButton: MaterialButton
+    private lateinit var unlockButton: MaterialButton
+    private lateinit var backButton: ImageButton
 
     private val prefs by lazy { DashcamPrefs(this) }
     private val files = mutableListOf<DashcamVideoItem>()
@@ -38,9 +44,13 @@ class PlaybackActivity : AppCompatActivity() {
 
         listView = findViewById(R.id.videoList)
         videoView = findViewById(R.id.videoView)
+        emptyText = findViewById(R.id.emptyText)
         shareButton = findViewById(R.id.shareButton)
         deleteButton = findViewById(R.id.deleteButton)
         unlockButton = findViewById(R.id.unlockButton)
+        backButton = findViewById(R.id.backButton)
+
+        backButton.setOnClickListener { finish() }
 
         loadVideos()
 
@@ -105,15 +115,14 @@ class PlaybackActivity : AppCompatActivity() {
                 }
             }
 
-        val labels = files.map { item ->
-            if (item.locked) "[锁定] ${item.displayName}" else item.displayName
-        }
-        val adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
-        listView.adapter = adapter
+        emptyText.visibility = if (files.isEmpty()) View.VISIBLE else View.GONE
+        listView.adapter = VideoListAdapter(files)
         listView.setOnItemClickListener { _, _, position, _ ->
             if (position !in files.indices) return@setOnItemClickListener
             currentSelected = files[position]
             playSelected()
+            (listView.adapter as? VideoListAdapter)?.selectedIndex = position
+            (listView.adapter as? BaseAdapter)?.notifyDataSetChanged()
         }
         currentSelected = null
         videoView.stopPlayback()
@@ -168,5 +177,33 @@ class PlaybackActivity : AppCompatActivity() {
     private fun toast(msg: String) {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
-}
 
+    private inner class VideoListAdapter(
+        private val items: List<DashcamVideoItem>
+    ) : BaseAdapter() {
+        var selectedIndex: Int = -1
+
+        override fun getCount(): Int = items.size
+        override fun getItem(position: Int): DashcamVideoItem = items[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val view = convertView ?: LayoutInflater.from(this@PlaybackActivity)
+                .inflate(R.layout.item_video, parent, false)
+            val item = items[position]
+            val title = view.findViewById<TextView>(R.id.titleText)
+            val meta = view.findViewById<TextView>(R.id.metaText)
+            val badge = view.findViewById<TextView>(R.id.lockBadge)
+
+            title.text = item.displayName
+            meta.text = if (position == selectedIndex) {
+                getString(R.string.playback_selected)
+            } else {
+                item.segmentKey
+            }
+            badge.visibility = if (item.locked) View.VISIBLE else View.GONE
+            view.alpha = if (position == selectedIndex) 1f else 0.92f
+            return view
+        }
+    }
+}

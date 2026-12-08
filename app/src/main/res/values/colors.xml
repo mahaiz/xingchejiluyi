@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="dashcam_black">#FF07090C</color>
+    <color name="dashcam_surface">#FF12161C</color>
+    <color name="dashcam_surface_elevated">#FF1B2129</color>
+    <color name="dashcam_border">#33FFFFFF</color>
+    <color name="dashcam_text_primary">#FFF4F6F8</color>
+    <color name="dashcam_text_secondary">#FFA7B0BC</color>
+    <color name="dashcam_text_muted">#FF6F7885</color>
+    <color name="dashcam_accent">#FFE2B15A</color>
+    <color name="dashcam_record">#FFE14B4B</color>
+    <color name="dashcam_record_soft">#CCE14B4B</color>
+    <color name="dashcam_lock">#FF4DB6AC</color>
+    <color name="dashcam_scrim">#9907090C</color>
+    <color name="dashcam_chip">#CC12161C</color>
+    <color name="dashcam_overlay_panel">#B312161C</color>
+</resources>

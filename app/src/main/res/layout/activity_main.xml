@@ -1,78 +1,187 @@
 <?xml version="1.0" encoding="utf-8"?>
-
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:padding="16dp">
-
-    <TextView
-        android:id="@+id/statusText"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="@string/app_name"
-        android:textSize="18sp"
-        android:textStyle="bold" />
+    android:background="@color/dashcam_black">
 
     <TextureView
         android:id="@+id/previewView"
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:layout_marginTop="12dp" />
+        android:layout_height="match_parent" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="140dp"
+        android:layout_gravity="top"
+        android:background="@drawable/bg_top_panel" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="230dp"
+        android:layout_gravity="bottom"
+        android:background="@drawable/bg_bottom_panel" />
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_gravity="top"
+        android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:layout_marginTop="12dp">
+        android:paddingStart="16dp"
+        android:paddingTop="20dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="8dp">
 
-        <Button
-            android:id="@+id/startButton"
+        <LinearLayout
+            android:id="@+id/recordingBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_rec_badge"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone"
+            tools:visibility="visible">
+
+            <View
+                android:layout_width="8dp"
+                android:layout_height="8dp"
+                android:background="@drawable/bg_record_inner_idle" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:text="@string/rec_badge"
+                android:textColor="@color/dashcam_text_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/elapsedText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:fontFamily="monospace"
+                android:text="00:00"
+                android:textColor="@color/dashcam_text_primary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/statusText"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
+            android:layout_marginStart="10dp"
             android:layout_weight="1"
-            android:text="@string/start" />
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/status_ready"
+            android:textColor="@color/dashcam_text_secondary"
+            android:textSize="13sp" />
 
-        <Button
-            android:id="@+id/stopButton"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
+        <Spinner
+            android:id="@+id/lensSpinner"
+            android:layout_width="wrap_content"
+            android:layout_height="40dp"
+            android:background="@drawable/bg_chip"
+            android:minWidth="108dp"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
+            android:popupBackground="@color/dashcam_surface_elevated" />
+
+        <ImageButton
+            android:id="@+id/playbackButton"
+            style="@style/DashcamIconButton"
             android:layout_marginStart="8dp"
-            android:text="@string/stop" />
+            android:contentDescription="@string/playback"
+            android:src="@drawable/ic_playback" />
+
+        <ImageButton
+            android:id="@+id/settingsButton"
+            style="@style/DashcamIconButton"
+            android:layout_marginStart="8dp"
+            android:contentDescription="@string/settings"
+            android:src="@drawable/ic_settings" />
     </LinearLayout>
 
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
-        android:text="@string/current_lens" />
-
-    <Spinner
-        android:id="@+id/lensSpinner"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content" />
-
-    <Button
-        android:id="@+id/lockButton"
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="@string/lock"
-        android:layout_marginTop="12dp" />
+        android:layout_gravity="bottom"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:paddingStart="20dp"
+        android:paddingEnd="20dp"
+        android:paddingBottom="28dp">
 
-    <Button
-        android:id="@+id/playbackButton"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="@string/playback"
-        android:layout_marginTop="12dp" />
+        <TextView
+            android:id="@+id/hintText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="18dp"
+            android:text="@string/status_ready"
+            android:textColor="@color/dashcam_text_secondary"
+            android:textSize="13sp" />
 
-    <Button
-        android:id="@+id/settingsButton"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="@string/settings"
-        android:layout_marginTop="12dp" />
+        <RelativeLayout
+            android:layout_width="match_parent"
+            android:layout_height="110dp">
 
-</LinearLayout>
+            <LinearLayout
+                android:id="@+id/lockGroup"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentStart="true"
+                android:layout_centerVertical="true"
+                android:layout_marginStart="12dp"
+                android:gravity="center_horizontal"
+                android:orientation="vertical">
+
+                <ImageButton
+                    android:id="@+id/lockButton"
+                    android:layout_width="64dp"
+                    android:layout_height="64dp"
+                    android:background="@drawable/bg_lock_button"
+                    android:contentDescription="@string/lock"
+                    android:enabled="false"
+                    android:padding="18dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_lock"
+                    android:tint="@color/dashcam_text_muted" />
+
+                <TextView
+                    android:id="@+id/lockCaption"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/lock"
+                    android:textColor="@color/dashcam_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <FrameLayout
+                android:layout_width="96dp"
+                android:layout_height="96dp"
+                android:layout_centerInParent="true">
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/bg_record_button" />
+
+                <ImageButton
+                    android:id="@+id/recordButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@android:color/transparent"
+                    android:contentDescription="@string/start"
+                    android:padding="22dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/bg_record_inner_idle" />
+            </FrameLayout>
+        </RelativeLayout>
+    </LinearLayout>
+
+</FrameLayout>

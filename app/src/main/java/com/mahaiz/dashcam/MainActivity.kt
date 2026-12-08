@@ -6,11 +6,15 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.view.TextureView
+import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
-import android.widget.Button
+import android.widget.ImageButton
+import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -20,18 +24,24 @@ import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
+    private lateinit var hintText: TextView
+    private lateinit var elapsedText: TextView
+    private lateinit var recordingBadge: LinearLayout
     private lateinit var previewView: TextureView
-    private lateinit var startButton: Button
-    private lateinit var stopButton: Button
-    private lateinit var lockButton: Button
-    private lateinit var playbackButton: Button
-    private lateinit var settingsButton: Button
+    private lateinit var recordButton: ImageButton
+    private lateinit var lockButton: ImageButton
+    private lateinit var lockCaption: TextView
+    private lateinit var playbackButton: ImageButton
+    private lateinit var settingsButton: ImageButton
     private lateinit var lensSpinner: Spinner
 
     private var serviceBound = false
     private var service: DashcamService? = null
     private var preview: CameraPreviewController? = null
+    private var recordingStartElapsedRealtime = 0L
+    private var wasRecording = false
 
+    private val uiHandler = Handler(Looper.getMainLooper())
     private val prefs by lazy { DashcamPrefs(this) }
 
     private val requiredPermissions = arrayOf(
@@ -41,15 +51,42 @@ class MainActivity : AppCompatActivity() {
         Manifest.permission.ACCESS_COARSE_LOCATION,
     )
 
+    private val tickElapsed = object : Runnable {
+        override fun run() {
+            if (service?.isRecording == true) {
+                val elapsedMs = android.os.SystemClock.elapsedRealtime() - recordingStartElapsedRealtime
+                elapsedText.text = formatElapsed(elapsedMs)
+                uiHandler.postDelayed(this, 500L)
+            }
+        }
+    }
+
+    private val pollService = object : Runnable {
+        override fun run() {
+            refreshUiFromService()
+            uiHandler.postDelayed(this, 700L)
+        }
+    }
+
     private val requestPermissionsLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grantedMap ->
-            val allGranted = requiredPermissions.all { grantedMap[it] == true }
+            // Preview only needs camera; recording still needs the full set.
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED
+            ) {
+                ensurePreview()
+            }
+            val allGranted = requiredPermissions.all {
+                grantedMap[it] == true ||
+                    ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+            }
             if (!allGranted) {
-                Toast.makeText(this, getString(R.string.permission_required), Toast.LENGTH_LONG).show()
+                if (pendingStartAfterPermissions) {
+                    Toast.makeText(this, getString(R.string.permission_required), Toast.LENGTH_LONG).show()
+                    pendingStartAfterPermissions = false
+                }
                 return@registerForActivityResult
             }
-            // Permissions ok: show preview first; only start recording if user just pressed Start.
-            ensurePreview()
             if (pendingStartAfterPermissions) {
                 pendingStartAfterPermissions = false
                 startDashcam(selectedLensId())
@@ -91,10 +128,13 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         statusText = findViewById(R.id.statusText)
+        hintText = findViewById(R.id.hintText)
+        elapsedText = findViewById(R.id.elapsedText)
+        recordingBadge = findViewById(R.id.recordingBadge)
         previewView = findViewById(R.id.previewView)
-        startButton = findViewById(R.id.startButton)
-        stopButton = findViewById(R.id.stopButton)
+        recordButton = findViewById(R.id.recordButton)
         lockButton = findViewById(R.id.lockButton)
+        lockCaption = findViewById(R.id.lockCaption)
         playbackButton = findViewById(R.id.playbackButton)
         settingsButton = findViewById(R.id.settingsButton)
         lensSpinner = findViewById(R.id.lensSpinner)
@@ -124,32 +164,29 @@ class MainActivity : AppCompatActivity() {
             }
         }.start()
 
-        startButton.setOnClickListener {
-            val missing = requiredPermissions.filter {
-                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-            }
-            if (missing.isNotEmpty()) {
-                pendingStartAfterPermissions = true
-                requestPermissionsLauncher.launch(missing.toTypedArray())
+        recordButton.setOnClickListener {
+            if (service?.isRecording == true) {
+                stopDashcam()
             } else {
-                startDashcam(selectedLensId())
+                val missing = requiredPermissions.filter {
+                    ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+                }
+                if (missing.isNotEmpty()) {
+                    pendingStartAfterPermissions = true
+                    requestPermissionsLauncher.launch(missing.toTypedArray())
+                } else {
+                    startDashcam(selectedLensId())
+                }
             }
-        }
-
-        stopButton.setOnClickListener {
-            val intent = Intent(this, DashcamService::class.java).apply {
-                action = DashcamService.ACTION_STOP_RECORDING
-            }
-            startService(intent)
-            // Preview will resume after service reports not recording.
-            previewView.postDelayed({ ensurePreview() }, 800)
         }
 
         lockButton.setOnClickListener {
+            if (service?.isRecording != true) return@setOnClickListener
             val intent = Intent(this, DashcamService::class.java).apply {
                 action = DashcamService.ACTION_LOCK_CURRENT
             }
             startService(intent)
+            Toast.makeText(this, getString(R.string.locked_toast), Toast.LENGTH_SHORT).show()
         }
 
         playbackButton.setOnClickListener {
@@ -178,10 +215,13 @@ class MainActivity : AppCompatActivity() {
         // Bind without auto-creating a recording session. Service may already be running.
         val intent = Intent(this, DashcamService::class.java)
         bindService(intent, serviceConnection, BIND_AUTO_CREATE)
+        uiHandler.post(pollService)
     }
 
     override fun onStop() {
         super.onStop()
+        uiHandler.removeCallbacks(pollService)
+        uiHandler.removeCallbacks(tickElapsed)
         if (serviceBound) {
             unbindService(serviceConnection)
             serviceBound = false
@@ -198,10 +238,10 @@ class MainActivity : AppCompatActivity() {
         val lenses = listOf(LensId.MAIN, LensId.ULTRA_WIDE, LensId.TELE, LensId.FRONT)
         val adapter = ArrayAdapter(
             this,
-            android.R.layout.simple_spinner_item,
+            R.layout.item_spinner_lens,
             lenses.map { it.label }
         )
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        adapter.setDropDownViewResource(R.layout.item_spinner_lens)
         lensSpinner.adapter = adapter
         lensSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
@@ -271,6 +311,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun stopDashcam() {
+        val intent = Intent(this, DashcamService::class.java).apply {
+            action = DashcamService.ACTION_STOP_RECORDING
+        }
+        startService(intent)
+        // Preview will resume after service reports not recording.
+        previewView.postDelayed({ ensurePreview() }, 800)
+    }
+
     private fun ensurePreview() {
         if (service?.isRecording == true) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
@@ -284,16 +333,59 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshUiFromService() {
         val recording = service?.isRecording ?: false
-        statusText.text = if (recording) {
-            "录像中 (${service?.currentLens?.label ?: ""})"
-        } else {
-            "已停止"
+        val lensLabel = service?.currentLens?.label ?: selectedLensId().label
+
+        if (recording && !wasRecording) {
+            recordingStartElapsedRealtime = android.os.SystemClock.elapsedRealtime()
+            uiHandler.removeCallbacks(tickElapsed)
+            uiHandler.post(tickElapsed)
         }
-        startButton.isEnabled = !recording
-        stopButton.isEnabled = recording
+        if (!recording && wasRecording) {
+            uiHandler.removeCallbacks(tickElapsed)
+            elapsedText.text = "00:00"
+            ensurePreview()
+        }
+        wasRecording = recording
+
+        recordingBadge.visibility = if (recording) View.VISIBLE else View.GONE
+        statusText.text = if (recording) {
+            "$lensLabel"
+        } else {
+            getString(R.string.status_ready)
+        }
+        hintText.text = if (recording) {
+            getString(R.string.status_recording)
+        } else {
+            getString(R.string.status_ready)
+        }
+
+        recordButton.isSelected = recording
+        recordButton.setImageResource(
+            if (recording) R.drawable.bg_record_inner_active else R.drawable.bg_record_inner_idle
+        )
+        recordButton.contentDescription = getString(if (recording) R.string.stop else R.string.start)
+
         lockButton.isEnabled = recording
+        lockButton.imageTintList = ContextCompat.getColorStateList(
+            this,
+            if (recording) R.color.dashcam_lock else R.color.dashcam_text_muted
+        )
+        lockCaption.setTextColor(
+            ContextCompat.getColor(
+                this,
+                if (recording) R.color.dashcam_text_secondary else R.color.dashcam_text_muted
+            )
+        )
+
         if (!recording) {
             ensurePreview()
         }
+    }
+
+    private fun formatElapsed(elapsedMs: Long): String {
+        val totalSec = (elapsedMs / 1000L).coerceAtLeast(0L)
+        val min = totalSec / 60L
+        val sec = totalSec % 60L
+        return String.format("%02d:%02d", min, sec)
     }
 }

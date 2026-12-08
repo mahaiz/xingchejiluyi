@@ -1,7 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Dashcam" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <item name="android:statusBarColor">@android:color/transparent</item>
+    <style name="Theme.Dashcam" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="colorPrimary">@color/dashcam_accent</item>
+        <item name="colorPrimaryVariant">@color/dashcam_surface_elevated</item>
+        <item name="colorOnPrimary">@color/dashcam_black</item>
+        <item name="colorSecondary">@color/dashcam_lock</item>
+        <item name="colorOnSecondary">@color/dashcam_black</item>
+        <item name="android:colorBackground">@color/dashcam_black</item>
+        <item name="colorSurface">@color/dashcam_surface</item>
+        <item name="colorOnSurface">@color/dashcam_text_primary</item>
+        <item name="android:statusBarColor">@color/dashcam_black</item>
+        <item name="android:navigationBarColor">@color/dashcam_black</item>
+        <item name="android:windowBackground">@color/dashcam_black</item>
+        <item name="android:textColorPrimary">@color/dashcam_text_primary</item>
+        <item name="android:textColorSecondary">@color/dashcam_text_secondary</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.Dashcam.Dialog</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+
+    <style name="ThemeOverlay.Dashcam.Dialog" parent="ThemeOverlay.MaterialComponents.MaterialAlertDialog">
+        <item name="colorSurface">@color/dashcam_surface_elevated</item>
+        <item name="colorOnSurface">@color/dashcam_text_primary</item>
+        <item name="android:background">@color/dashcam_surface_elevated</item>
     </style>
 </resources>
-
