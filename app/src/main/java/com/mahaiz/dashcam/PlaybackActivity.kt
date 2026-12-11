@@ -40,7 +40,9 @@ class PlaybackActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableDashcamEdgeToEdge()
         setContentView(R.layout.activity_playback)
+        findViewById<View>(R.id.playbackRoot).padForSystemBars(top = true, bottom = true)
 
         listView = findViewById(R.id.videoList)
         videoView = findViewById(R.id.videoView)

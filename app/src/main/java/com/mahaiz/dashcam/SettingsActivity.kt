@@ -3,6 +3,7 @@ package com.mahaiz.dashcam
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
+import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.ImageButton
@@ -18,7 +19,9 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableDashcamEdgeToEdge()
         setContentView(R.layout.activity_settings)
+        findViewById<View>(R.id.settingsRoot).padForSystemBars(top = true, bottom = true)
 
         val backButton: ImageButton = findViewById(R.id.backButton)
         val autoStartSwitch: Switch = findViewById(R.id.autoStartSwitch)
@@ -42,7 +45,7 @@ class SettingsActivity : AppCompatActivity() {
                 ResolutionMode.F4K -> "4K（更清晰）"
             }
         }
-        val resAdapter = ArrayAdapter(this, R.layout.item_spinner_lens, labels)
+        val resAdapter = ArrayAdapter(this, R.layout.item_spinner_lens_selected, labels)
         resAdapter.setDropDownViewResource(R.layout.item_spinner_lens)
         resolutionSpinner.adapter = resAdapter
         resolutionSpinner.setSelection(modes.indexOf(prefs.resolutionMode).coerceAtLeast(0))

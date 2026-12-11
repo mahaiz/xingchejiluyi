@@ -23,13 +23,14 @@
         android:background="@drawable/bg_bottom_panel" />
 
     <LinearLayout
+        android:id="@+id/topBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="top"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="16dp"
-        android:paddingTop="20dp"
+        android:paddingTop="8dp"
         android:paddingEnd="16dp"
         android:paddingBottom="8dp">
 
@@ -84,7 +85,7 @@
         <Spinner
             android:id="@+id/lensSpinner"
             android:layout_width="wrap_content"
-            android:layout_height="40dp"
+            android:layout_height="44dp"
             android:background="@drawable/bg_chip"
             android:minWidth="108dp"
             android:paddingStart="4dp"
@@ -107,6 +108,7 @@
     </LinearLayout>
 
     <LinearLayout
+        android:id="@+id/bottomControls"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
@@ -114,7 +116,7 @@
         android:orientation="vertical"
         android:paddingStart="20dp"
         android:paddingEnd="20dp"
-        android:paddingBottom="28dp">
+        android:paddingBottom="16dp">
 
         <TextView
             android:id="@+id/hintText"

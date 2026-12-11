@@ -125,7 +125,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableDashcamEdgeToEdge()
         setContentView(R.layout.activity_main)
+        findViewById<View>(R.id.topBar).padForSystemBars(top = true)
+        findViewById<View>(R.id.bottomControls).padForSystemBars(bottom = true)
 
         statusText = findViewById(R.id.statusText)
         hintText = findViewById(R.id.hintText)
@@ -222,6 +225,10 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
         uiHandler.removeCallbacks(pollService)
         uiHandler.removeCallbacks(tickElapsed)
+        // Idle preview must not hold the camera in the background; onServiceConnected restarts it.
+        if (service?.isRecording != true) {
+            preview?.stop()
+        }
         if (serviceBound) {
             unbindService(serviceConnection)
             serviceBound = false
@@ -238,7 +245,7 @@ class MainActivity : AppCompatActivity() {
         val lenses = listOf(LensId.MAIN, LensId.ULTRA_WIDE, LensId.TELE, LensId.FRONT)
         val adapter = ArrayAdapter(
             this,
-            R.layout.item_spinner_lens,
+            R.layout.item_spinner_lens_selected,
             lenses.map { it.label }
         )
         adapter.setDropDownViewResource(R.layout.item_spinner_lens)
@@ -282,9 +289,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDashcam(lens: LensId) {
-        // Stop idle preview so the recording pipeline can open the camera.
-        preview?.stop()
-
         // Ask for notifications, but never block or crash if denied.
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -297,6 +301,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // The recording pipeline may only open the camera after the idle preview released it.
+        val previewController = preview
+        if (previewController != null) {
+            previewController.stop { startRecordingService(lens) }
+        } else {
+            startRecordingService(lens)
+        }
+    }
+
+    private fun startRecordingService(lens: LensId) {
         val intent = Intent(this, DashcamService::class.java).apply {
             action = DashcamService.ACTION_START_RECORDING
             putExtra(DashcamService.EXTRA_LENS_ID, lens.id)
@@ -377,9 +391,6 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        if (!recording) {
-            ensurePreview()
-        }
     }
 
     private fun formatElapsed(elapsedMs: Long): String {

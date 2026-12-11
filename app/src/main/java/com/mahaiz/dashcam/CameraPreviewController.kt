@@ -11,6 +11,7 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import android.view.TextureView
@@ -18,6 +19,11 @@ import androidx.core.content.ContextCompat
 
 /**
  * Idle live preview for the main UI. Stops before recording so DashcamRecorder can own the camera.
+ *
+ * Public methods are called on the main thread. All camera open/close work runs on the
+ * "dashcam-preview" thread, and the camera fields below are only touched there.
+ * start()/setLens() are idempotent: they never reopen a camera that is already open (or opening)
+ * for the requested lens.
  */
 class CameraPreviewController(
     private val context: Context,
@@ -28,77 +34,102 @@ class CameraPreviewController(
     }
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-    private var thread: HandlerThread? = null
-    private var handler: Handler? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val thread = HandlerThread("dashcam-preview").also { it.start() }
+    private val handler = Handler(thread.looper)
+
+    private var desiredLens: LensId = LensId.MAIN
+    private var enabled = false
+    private var released = false
+
+    // Preview-thread confined.
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
-    private var desiredLens: LensId = LensId.MAIN
-    @Volatile
-    private var enabled = false
+    private var openLens: LensId? = null
+    private var opening = false
+    private var generation = 0
+
+    init {
+        textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                if (enabled) openIfNeeded()
+            }
+
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
+
+            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                // Release the texture only after the camera stopped writing into it.
+                post {
+                    closeCamera()
+                    surface.release()
+                }
+                return false
+            }
+
+            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+        }
+    }
 
     fun setLens(lens: LensId) {
+        if (lens == desiredLens) return
         desiredLens = lens
-        if (enabled && textureView.isAvailable) {
-            restart()
-        }
+        if (enabled) openIfNeeded()
     }
 
     fun start() {
+        if (released) return
         enabled = true
-        ensureThread()
-        if (textureView.isAvailable) {
-            openPreview(textureView.surfaceTexture!!)
-        } else {
-            textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                    if (enabled) openPreview(surface)
-                }
-
-                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
-                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                    // Keep enabled so preview can restart when a new surface arrives.
-                    closeCamera()
-                    return true
-                }
-
-                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
-            }
-        }
+        openIfNeeded()
     }
 
-    fun stop() {
+    /** [onClosed] runs on the main thread once the camera has actually been released. */
+    fun stop(onClosed: (() -> Unit)? = null) {
         enabled = false
-        closeCamera()
-    }
-
-    private fun restart() {
-        closeCamera()
-        if (enabled && textureView.isAvailable) {
-            openPreview(textureView.surfaceTexture!!)
+        val queued = post {
+            closeCamera()
+            if (onClosed != null) mainHandler.post(onClosed)
         }
+        if (!queued && onClosed != null) mainHandler.post(onClosed)
     }
 
-    private fun ensureThread() {
-        if (thread != null) return
-        thread = HandlerThread("dashcam-preview").also { it.start() }
-        handler = Handler(thread!!.looper)
+    fun release() {
+        stop()
+        released = true
+        thread.quitSafely()
     }
 
-    private fun openPreview(surfaceTexture: SurfaceTexture) {
+    private fun post(block: () -> Unit): Boolean = !released && handler.post(block)
+
+    private fun openIfNeeded() {
+        if (!textureView.isAvailable) return
+        val texture = textureView.surfaceTexture ?: return
+        val lens = desiredLens
+        post { openOnThread(texture, lens) }
+    }
+
+    private fun openOnThread(surfaceTexture: SurfaceTexture, lens: LensId) {
+        if ((device != null || opening) && openLens == lens) return
+        closeCamera()
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED
         ) {
             Log.w(TAG, "CAMERA permission missing; skip preview")
             return
         }
-        ensureThread()
-        closeCamera()
-        val cameraId = selectCameraId(desiredLens)
+        val gen = ++generation
+        opening = true
+        openLens = lens
         try {
+            val cameraId = selectCameraId(lens)
             surfaceTexture.setDefaultBufferSize(1280, 720)
             val surface = Surface(surfaceTexture)
             cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    if (gen != generation) {
+                        camera.close()
+                        return
+                    }
+                    opening = false
                     device = camera
                     try {
                         val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
@@ -112,6 +143,10 @@ class CameraPreviewController(
                             listOf(surface),
                             object : CameraCaptureSession.StateCallback() {
                                 override fun onConfigured(session: CameraCaptureSession) {
+                                    if (gen != generation) {
+                                        session.close()
+                                        return
+                                    }
                                     this@CameraPreviewController.session = session
                                     try {
                                         session.setRepeatingRequest(builder.build(), null, handler)
@@ -129,25 +164,43 @@ class CameraPreviewController(
                         )
                     } catch (t: Throwable) {
                         Log.w(TAG, "preview setup failed: ${t.message}")
-                        camera.close()
                     }
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
+                    Log.w(TAG, "preview camera disconnected")
+                    onCameraLost(camera, gen)
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     Log.w(TAG, "preview camera error=$error")
-                    camera.close()
+                    onCameraLost(camera, gen)
                 }
             }, handler)
         } catch (t: Throwable) {
             Log.w(TAG, "openCamera failed: ${t.message}")
+            if (gen == generation) {
+                opening = false
+                openLens = null
+            }
+        }
+    }
+
+    private fun onCameraLost(camera: CameraDevice, gen: Int) {
+        if (gen == generation) {
+            closeCamera()
+        } else {
+            try {
+                camera.close()
+            } catch (_: Throwable) {
+            }
         }
     }
 
     private fun closeCamera() {
+        generation++
+        opening = false
+        openLens = null
         try {
             session?.close()
         } catch (_: Throwable) {
@@ -182,15 +235,5 @@ class CameraPreviewController(
             LensId.MAIN -> sorted.getOrNull(1) ?: sorted.firstOrNull() ?: ids.first()
             LensId.TELE -> sorted.getOrNull(2) ?: sorted.lastOrNull() ?: ids.first()
         }
-    }
-
-    fun release() {
-        stop()
-        try {
-            thread?.quitSafely()
-        } catch (_: Throwable) {
-        }
-        thread = null
-        handler = null
     }
 }
