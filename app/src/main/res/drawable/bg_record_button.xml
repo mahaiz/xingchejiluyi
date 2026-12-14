@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_selected="true">
+        <shape android:shape="oval">
+            <solid android:color="@color/dashcam_record" />
+            <size
+                android:width="84dp"
+                android:height="84dp" />
+            <stroke
+                android:width="4dp"
+                android:color="#66FFFFFF" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="oval">
+            <solid android:color="@color/dashcam_record" />
+            <size
+                android:width="84dp"
+                android:height="84dp" />
+            <stroke
+                android:width="5dp"
+                android:color="#EEFFFFFF" />
+        </shape>
+    </item>
+</selector>

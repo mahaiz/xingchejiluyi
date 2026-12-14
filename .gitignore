@@ -3,6 +3,16 @@
 build/
 local.properties
 captures/
+*.apk
+*.ap_
+*.aab
+
+# Signing secrets — never commit
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+*.signing.env
 
 # Android SDK / local toolchains (never commit)
 android-sdk/
