@@ -19,6 +19,7 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedOrientation = prefs.orientationMode.toScreenOrientation()
         enableDashcamEdgeToEdge()
         setContentView(R.layout.activity_settings)
         findViewById<View>(R.id.settingsRoot).padForSystemBars(top = true, bottom = true)

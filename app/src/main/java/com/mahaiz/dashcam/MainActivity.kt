@@ -34,6 +34,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var playbackButton: ImageButton
     private lateinit var settingsButton: ImageButton
     private lateinit var lensSpinner: Spinner
+    private lateinit var orientationButton: TextView
 
     private var serviceBound = false
     private var service: DashcamService? = null
@@ -125,6 +126,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyOrientationMode(prefs.orientationMode)
         enableDashcamEdgeToEdge()
         setContentView(R.layout.activity_main)
         findViewById<View>(R.id.topBar).padForSystemBars(top = true)
@@ -141,8 +143,10 @@ class MainActivity : AppCompatActivity() {
         playbackButton = findViewById(R.id.playbackButton)
         settingsButton = findViewById(R.id.settingsButton)
         lensSpinner = findViewById(R.id.lensSpinner)
+        orientationButton = findViewById(R.id.orientationButton)
 
         setupLensSpinner()
+        refreshOrientationButton()
         refreshUiFromService()
         preview = CameraPreviewController(this, previewView)
 
@@ -198,6 +202,19 @@ class MainActivity : AppCompatActivity() {
 
         settingsButton.setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
+        }
+
+        orientationButton.setOnClickListener {
+            val next = prefs.orientationMode.next()
+            prefs.orientationMode = next
+            applyOrientationMode(next)
+            refreshOrientationButton()
+            val toastRes = when (next) {
+                OrientationMode.AUTO -> R.string.orientation_toast_auto
+                OrientationMode.PORTRAIT -> R.string.orientation_toast_portrait
+                OrientationMode.LANDSCAPE -> R.string.orientation_toast_landscape
+            }
+            Toast.makeText(this, getString(toastRes), Toast.LENGTH_SHORT).show()
         }
 
         // First-run: request camera/mic/location so idle preview can start.
@@ -398,5 +415,18 @@ class MainActivity : AppCompatActivity() {
         val min = totalSec / 60L
         val sec = totalSec % 60L
         return String.format("%02d:%02d", min, sec)
+    }
+
+    private fun applyOrientationMode(mode: OrientationMode) {
+        requestedOrientation = mode.toScreenOrientation()
+    }
+
+    private fun refreshOrientationButton() {
+        val mode = prefs.orientationMode
+        orientationButton.text = when (mode) {
+            OrientationMode.AUTO -> getString(R.string.orientation_auto)
+            OrientationMode.PORTRAIT -> getString(R.string.orientation_portrait)
+            OrientationMode.LANDSCAPE -> getString(R.string.orientation_landscape)
+        }
     }
 }

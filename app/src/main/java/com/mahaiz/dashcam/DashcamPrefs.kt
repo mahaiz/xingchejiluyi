@@ -49,6 +49,15 @@ class DashcamPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_HAS_SHOWN_FIRST_GUIDE, false)
         set(value) = prefs.edit().putBoolean(KEY_HAS_SHOWN_FIRST_GUIDE, value).apply()
 
+    /** AUTO follows the phone; PORTRAIT / LANDSCAPE lock the activity. */
+    var orientationMode: OrientationMode
+        get() {
+            val raw = prefs.getString(KEY_ORIENTATION_MODE, OrientationMode.AUTO.id)
+                ?: OrientationMode.AUTO.id
+            return OrientationMode.fromId(raw)
+        }
+        set(value) = prefs.edit().putString(KEY_ORIENTATION_MODE, value.id).apply()
+
     fun clearLastStopReason() {
         prefs.edit().remove(KEY_LAST_STOP_REASON).apply()
     }
@@ -64,6 +73,7 @@ class DashcamPrefs(context: Context) {
         private const val KEY_LAST_STOP_REASON = "last_stop_reason"
         private const val KEY_LAST_WAS_RECORDING_ACTIVE = "last_was_recording_active"
         private const val KEY_HAS_SHOWN_FIRST_GUIDE = "has_shown_first_guide"
+        private const val KEY_ORIENTATION_MODE = "orientation_mode"
 
         private const val DEFAULT_FOLDER_LIMIT_GB: Long = 20L
     }

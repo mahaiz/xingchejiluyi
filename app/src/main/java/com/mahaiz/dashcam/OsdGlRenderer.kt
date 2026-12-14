@@ -3,6 +3,7 @@ package com.mahaiz.dashcam
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
@@ -15,7 +16,6 @@ import android.opengl.GLES20
 import android.opengl.GLUtils
 import android.util.Log
 import android.view.Surface
-import java.lang.Math.max
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -25,12 +25,17 @@ import java.util.concurrent.atomic.AtomicReference
  * - Camera2 输出到 SurfaceTexture -> OES 外部纹理
  * - Canvas 绘制文字 -> 纹理叠加
  * - 渲染到 MediaRecorder 的输入 Surface
+ *
+ * [orientationHint] matches MediaRecorder.setOrientationHint: OSD is placed on the buffer
+ * edge that becomes the bottom after players apply that clockwise rotation, so landscape
+ * (hint 0 / 180) and portrait (hint 90 / 270) both keep an upright bottom watermark.
  */
 class OsdGlRenderer(
     private val outputSurface: Surface,
     private val outputWidth: Int,
     private val outputHeight: Int,
-    private val overlayBottom: Boolean = true,
+    private val orientationHint: Int = 0,
+    private val landscape: Boolean = true,
 ) {
     companion object {
         private const val TAG = "OsdGlRenderer"
@@ -77,22 +82,73 @@ class OsdGlRenderer(
     private val overlayPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     private var lastOverlayKey: String? = null
-    private var overlayTopNdc: Float = 0f
+    private val osdEdge: OsdBufferEdge = RecordingOrientation.osdBufferEdge(orientationHint)
+    private val overlayAlongWidth: Boolean =
+        osdEdge == OsdBufferEdge.BOTTOM || osdEdge == OsdBufferEdge.TOP
 
     init {
-        val overlayHeightPx = (outputHeight * 0.16f).toInt().coerceAtLeast(120)
-        overlayBitmap = Bitmap.createBitmap(outputWidth, overlayHeightPx, Bitmap.Config.ARGB_8888)
+        // Landscape encode buffer is always outputWidth x outputHeight (e.g. 1920x1080).
+        // Bar thickness: a bit thinner in landscape so it stays out of the road center.
+        val thicknessFrac = if (landscape) 0.14f else 0.18f
+        val thicknessPx = if (overlayAlongWidth) {
+            (outputHeight * thicknessFrac).toInt().coerceAtLeast(120)
+        } else {
+            (outputWidth * thicknessFrac).toInt().coerceAtLeast(120)
+        }
+        val bitmapW = if (overlayAlongWidth) outputWidth else thicknessPx
+        val bitmapH = if (overlayAlongWidth) thicknessPx else outputHeight
+        overlayBitmap = Bitmap.createBitmap(bitmapW, bitmapH, Bitmap.Config.ARGB_8888)
         overlayPaint.color = Color.WHITE
-        overlayPaint.textSize = overlayHeightPx * 0.12f
         overlayPaint.isAntiAlias = true
-
-        // Compute NDC top for overlay.
-        val overlayNdcH = overlayHeightPx.toFloat() / outputHeight.toFloat() * 2f
-        overlayTopNdc = if (overlayBottom) -1f + overlayNdcH else 1f - overlayNdcH
-
-        // Initialize texture content.
         overlayBitmap.eraseColor(Color.TRANSPARENT)
+        Log.i(
+            TAG,
+            "OSD edge=$osdEdge landscape=$landscape hint=$orientationHint bar=${bitmapW}x${bitmapH}"
+        )
     }
+
+    /** NDC quad for the OSD bar on the chosen buffer edge (TRIANGLE_STRIP order). */
+    private fun overlayPositionCoords(): FloatArray {
+        val alongFrac = if (overlayAlongWidth) {
+            overlayBitmap.height.toFloat() / outputHeight.toFloat()
+        } else {
+            overlayBitmap.width.toFloat() / outputWidth.toFloat()
+        }
+        val span = alongFrac * 2f
+        return when (osdEdge) {
+            OsdBufferEdge.BOTTOM -> floatArrayOf(
+                -1f, -1f,
+                1f, -1f,
+                -1f, -1f + span,
+                1f, -1f + span,
+            )
+            OsdBufferEdge.TOP -> floatArrayOf(
+                -1f, 1f - span,
+                1f, 1f - span,
+                -1f, 1f,
+                1f, 1f,
+            )
+            OsdBufferEdge.LEFT -> floatArrayOf(
+                -1f, -1f,
+                -1f + span, -1f,
+                -1f, 1f,
+                -1f + span, 1f,
+            )
+            OsdBufferEdge.RIGHT -> floatArrayOf(
+                1f - span, -1f,
+                1f, -1f,
+                1f - span, 1f,
+                1f, 1f,
+            )
+        }
+    }
+
+    private fun overlayTexCoords(): FloatArray = floatArrayOf(
+        0f, 1f,
+        1f, 1f,
+        0f, 0f,
+        1f, 0f,
+    )
 
     fun getCameraSurfaceTexture(): SurfaceTexture {
         return cameraSurfaceTexture
@@ -156,22 +212,8 @@ class OsdGlRenderer(
                 texBufferCamera = createFloatBuffer(
                     floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
                 )
-                posBufferOverlay = createFloatBuffer(
-                    floatArrayOf(
-                        -1f, if (overlayBottom) -1f else overlayTopNdc,
-                        1f, if (overlayBottom) -1f else overlayTopNdc,
-                        -1f, overlayTopNdc,
-                        1f, overlayTopNdc
-                    )
-                )
-                texBufferOverlay = createFloatBuffer(
-                    floatArrayOf(
-                        0f, if (overlayBottom) 1f else 0f,
-                        1f, if (overlayBottom) 1f else 0f,
-                        0f, if (overlayBottom) 0f else 1f,
-                        1f, if (overlayBottom) 0f else 1f
-                    )
-                )
+                posBufferOverlay = createFloatBuffer(overlayPositionCoords())
+                texBufferOverlay = createFloatBuffer(overlayTexCoords())
 
                 GLES20.glUseProgram(cameraProgram)
                 aPosCamera = GLES20.glGetAttribLocation(cameraProgram, "aPosition")
@@ -297,32 +339,57 @@ class OsdGlRenderer(
     }
 
     private fun drawOverlayBitmap(osd: OsdData) {
-        overlayBitmap.eraseColor(Color.TRANSPARENT)
-        val c = Canvas(overlayBitmap)
-
-        // Semi-transparent background.
+        // Draw an upright horizontal bar for the *viewing* orientation, then rotate it onto
+        // the buffer edge that becomes the bottom after MediaRecorder orientationHint.
+        val viewBarWidth = if (overlayAlongWidth) outputWidth else outputHeight
+        val viewBarHeight = if (overlayAlongWidth) overlayBitmap.height else overlayBitmap.width
+        val temp = Bitmap.createBitmap(viewBarWidth, viewBarHeight, Bitmap.Config.ARGB_8888)
+        val tempCanvas = Canvas(temp)
         val bgPaint = Paint().apply {
             color = Color.argb(120, 0, 0, 0)
             style = Paint.Style.FILL
         }
-        c.drawRect(0f, 0f, overlayBitmap.width.toFloat(), overlayBitmap.height.toFloat(), bgPaint)
-
-        val x = overlayBitmap.width * 0.04f
-        var y = overlayBitmap.height * 0.16f
+        tempCanvas.drawRect(0f, 0f, viewBarWidth.toFloat(), viewBarHeight.toFloat(), bgPaint)
 
         overlayPaint.typeface = android.graphics.Typeface.MONOSPACE
-        overlayPaint.textSize = overlayBitmap.height * 0.14f
         overlayPaint.color = Color.WHITE
-
-        fun drawLine(s: String) {
-            c.drawText(s, x, y, overlayPaint)
-            y += overlayBitmap.height * 0.18f
+        val textSize = (viewBarHeight * 0.16f).coerceAtLeast(18f)
+        overlayPaint.textSize = textSize
+        val x = viewBarWidth * 0.03f
+        var y = viewBarHeight * 0.22f
+        val step = viewBarHeight * 0.20f
+        val lines = listOf(
+            osd.timeText,
+            "速率: ${osd.speedText}",
+            osd.locationText,
+            "海拔: ${osd.altitudeText} m",
+        )
+        for (line in lines) {
+            tempCanvas.drawText(line, x, y, overlayPaint)
+            y += step
         }
 
-        drawLine(osd.timeText)
-        drawLine("速率: ${osd.speedText}")
-        drawLine(osd.locationText)
-        drawLine("海拔: ${osd.altitudeText} m")
+        overlayBitmap.eraseColor(Color.TRANSPARENT)
+        val c = Canvas(overlayBitmap)
+        val matrix = Matrix()
+        when (osdEdge) {
+            OsdBufferEdge.BOTTOM -> Unit
+            OsdBufferEdge.TOP -> {
+                matrix.postRotate(180f)
+                matrix.postTranslate(viewBarWidth.toFloat(), viewBarHeight.toFloat())
+            }
+            OsdBufferEdge.LEFT -> {
+                // CCW 90° so player CW 90° leaves text upright on the bottom.
+                matrix.postRotate(-90f)
+                matrix.postTranslate(0f, viewBarWidth.toFloat())
+            }
+            OsdBufferEdge.RIGHT -> {
+                matrix.postRotate(90f)
+                matrix.postTranslate(viewBarHeight.toFloat(), 0f)
+            }
+        }
+        c.drawBitmap(temp, matrix, null)
+        temp.recycle()
     }
 
     private fun setupOverlayTexture() {

@@ -81,6 +81,8 @@ class DashcamRecorder(
     private var sessionResolution: ResolutionMode = resolutionMode
     private var currentResolutionWidth: Int = resolutionMode.width
     private var currentResolutionHeight: Int = resolutionMode.height
+    private var currentOrientationHint: Int = 0
+    private var recordingLandscape: Boolean = true
 
     private val overheatHandled = AtomicBoolean(false)
     private val loggedStabilization = AtomicBoolean(false)
@@ -209,6 +211,7 @@ class DashcamRecorder(
         val width = currentResolutionWidth
         val height = currentResolutionHeight
 
+        refreshRecordingOrientation()
         setupMediaRecorder(outputFile = currentSegmentTempFile!!)
         writeCurrentMeta(firstKey)
         val outputSurface = recorder!!.surface
@@ -217,7 +220,8 @@ class DashcamRecorder(
             outputSurface = outputSurface,
             outputWidth = width,
             outputHeight = height,
-            overlayBottom = true
+            orientationHint = currentOrientationHint,
+            landscape = recordingLandscape,
         ).also { it.start() }
 
         locationTracker = OsdLocationTracker(
@@ -546,6 +550,28 @@ class DashcamRecorder(
         }
     }
 
+    private fun refreshRecordingOrientation() {
+        val displayDegrees = RecordingOrientation.displayRotationDegrees(context)
+        recordingLandscape = RecordingOrientation.isLandscape(displayDegrees)
+        try {
+            val cameraId = selectCameraIdForLens(lens)
+            val characteristics = cameraManager.getCameraCharacteristics(cameraId)
+            currentOrientationHint =
+                RecordingOrientation.mediaOrientationHint(characteristics, displayDegrees)
+            val sensorOrientation =
+                characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: -1
+            Log.i(
+                TAG,
+                "orientation display=$displayDegrees° landscape=$recordingLandscape " +
+                    "sensor=$sensorOrientation hint=$currentOrientationHint cameraId=$cameraId"
+            )
+        } catch (t: Throwable) {
+            // Fall back to a landscape-friendly hint for typical back sensors (90°).
+            currentOrientationHint = if (recordingLandscape) 0 else 90
+            Log.w(TAG, "orientation probe failed, using hint=$currentOrientationHint: ${t.message}")
+        }
+    }
+
     private fun setupMediaRecorder(outputFile: File) {
         val recorder = if (android.os.Build.VERSION.SDK_INT >= 31) {
             MediaRecorder(context)
@@ -558,6 +584,7 @@ class DashcamRecorder(
         val w = currentResolutionWidth
         val h = currentResolutionHeight
         val silent = prefs.silent
+        val orientationHint = currentOrientationHint
 
         // MediaRecorder order: sources → format → encoders → size/bitrate → file → prepare
         // Silent mode: video-only (no audio track). Playback treats this as muted consistently.
@@ -584,7 +611,8 @@ class DashcamRecorder(
         recorder.setVideoSize(w, h)
         recorder.setVideoFrameRate(30)
         recorder.setVideoEncodingBitRate((w * h * 5 / 100).coerceAtLeast(3_000_000))
-        recorder.setOrientationHint(0)
+        // Bug D fix: write a real rotation tag from SENSOR_ORIENTATION + display rotation.
+        recorder.setOrientationHint(orientationHint)
         recorder.setOutputFile(outputFile.absolutePath)
         recorder.setOnInfoListener { _, what, _ ->
             // 802 == MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED
@@ -596,7 +624,10 @@ class DashcamRecorder(
 
         try {
             recorder.prepare()
-            Log.i(TAG, "MediaRecorder prepared hevc=$usingHevc silent=$silent ${w}x$h")
+            Log.i(
+                TAG,
+                "MediaRecorder prepared hevc=$usingHevc silent=$silent ${w}x$h hint=$orientationHint"
+            )
         } catch (t: Throwable) {
             Log.w(TAG, "HEVC prepare failed, fallback to H264: ${t.message}")
             recorder.reset()
@@ -615,7 +646,7 @@ class DashcamRecorder(
             recorder.setVideoSize(w, h)
             recorder.setVideoFrameRate(30)
             recorder.setVideoEncodingBitRate((w * h * 5 / 100).coerceAtLeast(3_000_000))
-            recorder.setOrientationHint(0)
+            recorder.setOrientationHint(orientationHint)
             recorder.setOutputFile(outputFile.absolutePath)
             recorder.setOnInfoListener { _, what, _ ->
                 if (what == MediaRecorder.MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED) {

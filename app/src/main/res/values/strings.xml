@@ -7,6 +7,13 @@
     <string name="lock">锁定</string>
     <string name="playback">回放</string>
     <string name="settings">设置</string>
+    <string name="orientation_toggle">横竖屏</string>
+    <string name="orientation_auto">自动</string>
+    <string name="orientation_portrait">竖屏</string>
+    <string name="orientation_landscape">横屏</string>
+    <string name="orientation_toast_auto">方向：跟随系统</string>
+    <string name="orientation_toast_portrait">方向：锁定竖屏</string>
+    <string name="orientation_toast_landscape">方向：锁定横屏</string>
     <string name="current_lens">镜头</string>
     <string name="resolution">分辨率</string>
     <string name="silent">静音录像</string>

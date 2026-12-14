@@ -40,6 +40,7 @@ class PlaybackActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedOrientation = prefs.orientationMode.toScreenOrientation()
         enableDashcamEdgeToEdge()
         setContentView(R.layout.activity_playback)
         findViewById<View>(R.id.playbackRoot).padForSystemBars(top = true, bottom = true)
